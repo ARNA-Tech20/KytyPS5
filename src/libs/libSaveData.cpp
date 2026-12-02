@@ -409,6 +409,11 @@ static std::filesystem::path save_param_path(const std::filesystem::path& direct
 	return directory / "sce_sys" / "param.bin";
 }
 
+// ArnaSX2: the save's icon, kept next to param.bin as on the console.
+static std::filesystem::path save_icon_path(const std::filesystem::path& directory) {
+	return directory / "sce_sys" / "icon0.png";
+}
+
 static int64_t newest_save_time(const std::filesystem::path& directory) {
 	int64_t mtime = 0;
 	std::error_code error;
@@ -1130,8 +1135,33 @@ int KYTY_SYSV_ABI SaveDataLoadIcon(const SaveDataMountPoint* mount_point, SaveDa
 	     "\t buf_size    = %" PRIu64 "\n",
 	     mount_point->data, reinterpret_cast<uint64_t>(icon->buf), icon->buf_size);
 
+	// ArnaSX2: return the icon the game saved (it always reported "no icon" before).
 	icon->data_size = 0;
-
+	Common::LockGuard lock(g_mount_mutex);
+	const int slot = g_mount_slots.Find(mount_point->data);
+	if (slot == SaveDataMountSlots::FULL) {
+		return SAVE_DATA_ERROR_NOT_MOUNTED;
+	}
+	const auto path = save_icon_path(g_mount_slots.Directory(static_cast<size_t>(slot)));
+	std::error_code error;
+	if (!std::filesystem::exists(path, error)) {
+		return error ? SAVE_DATA_ERROR_INTERNAL : SAVE_DATA_ERROR_NOT_FOUND;
+	}
+	Common::File file(path, Common::File::Mode::Read);
+	if (file.IsInvalid()) {
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+	const uint64_t size = file.Size();
+	if (icon->buf == nullptr || size > icon->buf_size || size > UINT32_MAX) {
+		// Needs proper testing: the console's answer to a too-small buffer is not known.
+		return SAVE_DATA_ERROR_PARAMETER;
+	}
+	uint32_t read = 0;
+	file.Read(icon->buf, static_cast<uint32_t>(size), &read);
+	if (read != size) {
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+	icon->data_size = size;
 	return OK;
 }
 
@@ -1379,15 +1409,30 @@ int KYTY_SYSV_ABI SaveDataGetMountInfo(const SaveDataMountPoint* mount_point,
 
 int KYTY_SYSV_ABI SaveDataSaveIcon(const SaveDataMountPoint* mount_point,
                                    const SaveDataIcon*       icon) {
-	EXIT_NOT_IMPLEMENTED(mount_point == nullptr);
-	EXIT_NOT_IMPLEMENTED(icon == nullptr);
+	PRINT_NAME();
+
+	// ArnaSX2: a bad argument is an error for the game, not a stop of the whole emulator.
+	if (mount_point == nullptr || icon == nullptr) {
+		return SAVE_DATA_ERROR_PARAMETER;
+	}
 
 	LOGF("\t buf       = %016" PRIx64 "\n"
 	     "\t buf_size  = %" PRIu64 "\n"
 	     "\t data_size = %" PRIu64 "\n",
 	     reinterpret_cast<uint64_t>(icon->buf), icon->buf_size, icon->data_size);
 
-	return OK;
+	if (icon->buf == nullptr || icon->data_size == 0 || icon->data_size > icon->buf_size ||
+	    icon->data_size > UINT32_MAX) {
+		return SAVE_DATA_ERROR_PARAMETER;
+	}
+	// ArnaSX2: keep the icon (it was dropped before), so the save list and LoadIcon can show it.
+	Common::LockGuard lock(g_mount_mutex);
+	const int slot = g_mount_slots.Find(mount_point->data);
+	if (slot == SaveDataMountSlots::FULL) {
+		return SAVE_DATA_ERROR_NOT_MOUNTED;
+	}
+	return write_save_file(save_icon_path(g_mount_slots.Directory(static_cast<size_t>(slot))),
+	                       icon->buf, static_cast<uint32_t>(icon->data_size));
 }
 
 } // namespace SaveData

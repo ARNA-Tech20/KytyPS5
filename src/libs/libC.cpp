@@ -615,9 +615,12 @@ static KYTY_SYSV_ABI int snprintf(VA_ARGS) {
 int KYTY_SYSV_ABI fflush(FILE* stream) {
 	PRINT_NAME();
 
-	EXIT_NOT_IMPLEMENTED(stream != stdout);
-
-	return ::fflush(stream);
+	// ArnaSX2: fflush(NULL) ("flush everything") is common and used to stop the emulator.
+	// stdout is the only stream guests get from here; anything else has nothing to flush.
+	if (stream == nullptr || stream == stdout) {
+		return ::fflush(stream);
+	}
+	return 0;
 }
 
 void* KYTY_SYSV_ABI memset(void* s, int c, size_t n) {
