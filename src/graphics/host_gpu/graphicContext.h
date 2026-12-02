@@ -108,6 +108,10 @@ struct GraphicContext {
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
 	void               LogMemoryBudget() const;
+	// ArnaSX2: prints which GPU and driver lost the device and how full its memory was, to the
+	// console as well as the log, so a report shows whether the card ran out of memory or its
+	// driver gave up.
+	void               ReportDeviceLost() const;
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;

@@ -77,6 +77,27 @@ void GraphicContext::LogMemoryBudget() const {
 	}
 }
 
+void GraphicContext::ReportDeviceLost() const {
+	const auto& device = physical_device_properties;
+	std::string text   = fmt::format(
+	      "--- Graphics device lost ---\nGPU: {} (vendor 0x{:04x}, device 0x{:04x}, driver 0x{:08x})\n",
+	      device.deviceName.data(), device.vendorID, device.deviceID, device.driverVersion);
+	if (allocator != nullptr) {
+		VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+		vmaGetHeapBudgets(allocator, budgets);
+		const auto& memory = physical_device_memory_properties;
+		for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {
+			const bool device_local = static_cast<bool>(memory.memoryHeaps[heap].flags &
+			                                            vk::MemoryHeapFlagBits::eDeviceLocal);
+			text += fmt::format("Memory heap {} ({}): {} MB used of {} MB\n", heap,
+			                    device_local ? "graphics card" : "shared",
+			                    static_cast<uint64_t>(budgets[heap].usage) >> 20u,
+			                    static_cast<uint64_t>(budgets[heap].budget) >> 20u);
+		}
+	}
+	Log::WriteToConsoleAndLog(text);
+}
+
 uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 	if (!CanReportMemoryUsage() || allocator == nullptr) {
 		return 0;
