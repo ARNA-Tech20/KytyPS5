@@ -410,6 +410,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	// ArnaSX2: VK_EXT_device_fault lets the driver say why it lost the device (see
+	// GraphicContext::ReportDeviceLost). Enabled only when the driver has the feature.
+	graphics.device_fault_enabled = false;
+	if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFaultFeaturesEXT fault_query {};
+		vk::PhysicalDeviceFeatures2        fault_features2 {.pNext = &fault_query};
+		physical_device.getFeatures2(&fault_features2);
+		if (fault_query.deviceFault == VK_TRUE) {
+			graphics.device_fault_enabled = add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+		}
+	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
@@ -700,6 +711,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!ray_query_enabled) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
+	}
+
+	// ArnaSX2: the fault feature goes on the front of the feature list.
+	vk::PhysicalDeviceFaultFeaturesEXT fault_features {.deviceFault = VK_TRUE};
+	if (graphics.device_fault_enabled) {
+		auto& head           = create.get<vk::DeviceCreateInfo>();
+		fault_features.pNext = const_cast<void*>(head.pNext);
+		head.pNext           = &fault_features;
 	}
 
 	vk::Device device = nullptr;
