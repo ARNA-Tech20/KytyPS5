@@ -20,6 +20,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <string>
+#include <vector>
 #include <cinttypes>
 
 namespace Libs::Graphics {
@@ -94,6 +96,38 @@ void GraphicContext::ReportDeviceLost() const {
 			                    static_cast<uint64_t>(budgets[heap].usage) >> 20u,
 			                    static_cast<uint64_t>(budgets[heap].budget) >> 20u);
 		}
+	}
+	// What the driver itself says went wrong, where it supports VK_EXT_device_fault.
+	if (device_fault_enabled && device != nullptr) {
+		vk::DeviceFaultCountsEXT counts {};
+		auto                     result = device.getFaultInfoEXT(&counts, nullptr);
+		if (result == vk::Result::eSuccess || result == vk::Result::eIncomplete) {
+			std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+			std::vector<vk::DeviceFaultVendorInfoEXT>  vendors(counts.vendorInfoCount);
+			counts.vendorBinarySize = 0; // the binary crash dump is not wanted here
+			vk::DeviceFaultInfoEXT info {};
+			info.pAddressInfos     = addresses.empty() ? nullptr : addresses.data();
+			info.pVendorInfos      = vendors.empty() ? nullptr : vendors.data();
+			info.pVendorBinaryData = nullptr;
+			result                 = device.getFaultInfoEXT(&counts, &info);
+			if (result == vk::Result::eSuccess || result == vk::Result::eIncomplete) {
+				text += fmt::format("Driver fault: {}\n", info.description.data());
+				for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); i++) {
+					text += fmt::format("Driver detail: {} (code 0x{:x}, data 0x{:x})\n",
+					                    vendors[i].description.data(), vendors[i].vendorFaultCode,
+					                    vendors[i].vendorFaultData);
+				}
+				for (uint32_t i = 0; i < counts.addressInfoCount && i < addresses.size(); i++) {
+					text += fmt::format("Fault address: {} at 0x{:x}\n",
+					                    vk::to_string(addresses[i].addressType),
+					                    static_cast<uint64_t>(addresses[i].reportedAddress));
+				}
+			}
+		} else {
+			text += fmt::format("Driver fault: not available ({})\n", vk::to_string(result));
+		}
+	} else {
+		text += "Driver fault: this driver does not report fault details\n";
 	}
 	Log::WriteToConsoleAndLog(text);
 }
