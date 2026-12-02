@@ -3,7 +3,7 @@ name: Build and Release KytyPS5
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, arnasx2 ]
   pull_request:
 
 concurrency:
@@ -456,7 +456,7 @@ jobs:
     if: >-
       always() &&
       github.event_name == 'push' &&
-      github.repository == 'KytyPS5/KytyPS5' &&
+      (github.repository == 'KytyPS5/KytyPS5' || github.ref == 'refs/heads/arnasx2') &&
       (needs.windows.result == 'success' ||
        needs.macos.result == 'success' ||
        needs.linux.result == 'success')
@@ -465,7 +465,8 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_NAME: ${{ needs.metadata.outputs.release_tag }}
+      # ArnaSX2's branch always publishes to the fixed "arnasx2-latest" release, which ArnaSX2 bundles.
+      RELEASE_NAME: ${{ github.ref == 'refs/heads/arnasx2' && 'arnasx2-latest' || needs.metadata.outputs.release_tag }}
 
     steps:
       - name: Download Windows build
@@ -536,6 +537,9 @@ jobs:
             fi
           done
           test "${#assets[@]}" -gt 0
+          if [[ "$RELEASE_NAME" == arnasx2-latest ]]; then
+            gh release delete "$RELEASE_NAME" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          fi
           if gh release view "$RELEASE_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$RELEASE_NAME" "${assets[@]}" \
               --clobber \
