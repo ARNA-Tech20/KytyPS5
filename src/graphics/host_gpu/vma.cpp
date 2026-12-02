@@ -98,9 +98,9 @@ void GraphicContext::ReportDeviceLost() const {
 		}
 	}
 	// What the driver itself says went wrong, where it supports VK_EXT_device_fault.
-	if (device_fault_enabled && device != nullptr) {
+	if (device_fault_enabled && this->device != nullptr) {
 		vk::DeviceFaultCountsEXT counts {};
-		auto                     result = device.getFaultInfoEXT(&counts, nullptr);
+		auto                     result = this->device.getFaultInfoEXT(&counts, nullptr);
 		if (result == vk::Result::eSuccess || result == vk::Result::eIncomplete) {
 			std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
 			std::vector<vk::DeviceFaultVendorInfoEXT>  vendors(counts.vendorInfoCount);
@@ -109,7 +109,7 @@ void GraphicContext::ReportDeviceLost() const {
 			info.pAddressInfos     = addresses.empty() ? nullptr : addresses.data();
 			info.pVendorInfos      = vendors.empty() ? nullptr : vendors.data();
 			info.pVendorBinaryData = nullptr;
-			result                 = device.getFaultInfoEXT(&counts, &info);
+			result                 = this->device.getFaultInfoEXT(&counts, &info);
 			if (result == vk::Result::eSuccess || result == vk::Result::eIncomplete) {
 				text += fmt::format("Driver fault: {}\n", info.description.data());
 				for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); i++) {
