@@ -878,6 +878,11 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	// ArnaSX2: compute work counts toward --flush-draws too; a frame of heavy dispatches is as long
+	// a submission as a frame of draws. The async compute queue is left as it was.
+	if (!IsAsyncComputeQueue()) {
+		CountDraw();
+	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
@@ -895,6 +900,9 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
+	}
+	if (!IsAsyncComputeQueue()) {
+		CountDraw(); // ArnaSX2: see DispatchDirect
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,

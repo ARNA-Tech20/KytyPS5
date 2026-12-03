@@ -97,6 +97,8 @@ void GraphicContext::ReportDeviceLost() const {
 			                    static_cast<uint64_t>(budgets[heap].budget) >> 20u);
 		}
 	}
+	text += fmt::format("Settings: flush every {} draws, basic GPU features {}\n",
+	                    Config::GetFlushDraws(), Config::BasicGpuFeaturesEnabled() ? "on" : "off");
 	// What the driver itself says went wrong, where it supports VK_EXT_device_fault.
 	if (device_fault_enabled && this->device != nullptr) {
 		vk::DeviceFaultCountsEXT counts {};
