@@ -484,8 +484,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
-	const bool ray_query_enabled =
-	    acceleration_structure.accelerationStructure && ray_query.rayQuery;
+	// ArnaSX2: --basic-gpu-features leaves the optional features that have a fallback off, so a
+	// driver that loses the device in one of them runs the fallback path instead.
+	const bool basic_gpu_features = Config::BasicGpuFeaturesEnabled();
+	const bool ray_query_enabled  = !basic_gpu_features &&
+	                               acceleration_structure.accelerationStructure && ray_query.rayQuery;
 	if (!barycentric_supported) {
 		Log::WriteToConsoleAndLog(
 		    "WARNING: Your GPU is not fully supported (fragmentShaderBarycentric is unavailable). "
@@ -540,9 +543,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.compute_subgroup_size_control_enabled ? "true" : "false",
 	     graphics.SupportsComputeWave64() ? "true" : "false");
 	graphics.provoking_vertex_last_enabled    = provoking_vertex.provokingVertexLast;
-	graphics.attachment_feedback_loop_enabled = feedback_layout.attachmentFeedbackLoopLayout &&
+	graphics.attachment_feedback_loop_enabled = !basic_gpu_features &&
+	                                            feedback_layout.attachmentFeedbackLoopLayout &&
 	                                            feedback_dynamic.attachmentFeedbackLoopDynamicState;
-	graphics.maintenance8_enabled             = maintenance8.maintenance8;
+	graphics.maintenance8_enabled             = !basic_gpu_features && maintenance8.maintenance8;
+	if (basic_gpu_features) {
+		Log::WriteToConsoleAndLog("Basic GPU features: depth feedback, conditional rendering, "
+		                          "maintenance8 and ray query are off\n");
+	}
 	graphics.ray_query_enabled                = ray_query_enabled;
 	// A coarser alignment rounds the range up past the guest's last byte.
 	graphics.robust_buffer_access_enabled =
@@ -560,7 +568,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
 		    std::lround(graphics.physical_device_properties.limits.timestampPeriod * 1000.0f));
 	}
-	graphics.conditional_rendering_enabled = conditional_rendering.conditionalRendering;
+	graphics.conditional_rendering_enabled =
+	    !basic_gpu_features && conditional_rendering.conditionalRendering;
 	LOGF("Vulkan maintenance8 support: %s\n",
 	     graphics.maintenance8_enabled ? "true" : "false");
 	LOGF("Vulkan depth feedback support: %s\n",

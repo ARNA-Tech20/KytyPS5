@@ -241,6 +241,10 @@ uint32_t GetFlushDraws() {
 	return g_config->flush_draws;
 }
 
+bool BasicGpuFeaturesEnabled() {
+	return g_config->basic_gpu_features;
+}
+
 bool TessellationEnabled() {
 	return g_config->tessellation_enabled;
 }
