@@ -20,6 +20,8 @@
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
+#include <string>
+#include <fmt/format.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -627,6 +629,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			auto* const base       = packet - offset;
 			for (uint32_t i = dump_begin; i < dump_end; i++) {
 				LOGF("\t%05" PRIx32 "%s %08" PRIx32 "\n", i, (i == offset ? ":" : " "), base[i]);
+			}
+			// ArnaSX2: the same words on the console too, where a launcher's run log picks them up.
+			// Without them an "unknown op" report cannot say whether the command is one the emulator
+			// lacks or the end of a command it mis-sized.
+			{
+				std::string text = "--- Unknown graphics command ---\n";
+				text += fmt::format("buffer of {} words, stopped at word 0x{:05x}, header 0x{:08x} "
+				                    "(type {}, op 0x{:02x}, length {})\n",
+				                    total_dw, offset, packet_header, packet_header >> 30u, opcode,
+				                    KYTY_PM4_LEN(packet_header));
+				for (uint32_t i = dump_begin; i < dump_end; i++) {
+					text += fmt::format("  {:05x}{} {:08x}\n", i, (i == offset ? ":" : " "), base[i]);
+				}
+				Log::WriteToConsoleAndLog(text);
 			}
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
