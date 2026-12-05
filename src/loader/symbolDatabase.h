@@ -6,6 +6,7 @@
 #include "common/stringUtils.h"
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Loader {
@@ -49,9 +50,15 @@ public:
 
 	static std::string GenerateName(const SymbolResolve& s);
 
+	// ArnaSX2: true when at least one symbol of this module was added.
+	[[nodiscard]] bool HasModule(const std::string& module) const {
+		return m_modules.contains(module);
+	}
+
 private:
 	std::vector<SymbolRecord>               m_symbols;
 	std::unordered_map<std::string, size_t> m_map;
+	std::unordered_set<std::string>         m_modules; // ArnaSX2
 };
 
 } // namespace Loader

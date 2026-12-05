@@ -15,6 +15,7 @@ struct RunOptions {
 	std::filesystem::path                elf;
 	std::filesystem::path                game_patch;
 	std::filesystem::path                addcont_dir;
+	std::filesystem::path                sys_modules_dir; // ArnaSX2
 	std::vector<Common::AddContentEntry> addcont;
 };
 

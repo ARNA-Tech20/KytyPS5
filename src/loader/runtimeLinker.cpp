@@ -31,7 +31,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <magic_enum.hpp>
 #include <memory>
 #include <vector>
@@ -1126,6 +1128,107 @@ void RuntimeLinker::RelocateAll() {
 	}
 }
 
+void RuntimeLinker::SetSystemModulesDir(const std::filesystem::path& dir) {
+	Common::LockGuard lock(m_mutex);
+	m_sys_modules_dir = dir;
+}
+
+// The first four bytes of a decrypted module. A module copied straight off the console is still
+// encrypted and starts with something else.
+static bool IsPlainElf(const std::filesystem::path& path) {
+	std::ifstream file(path, std::ios::binary);
+	char          magic[4] = {};
+	file.read(magic, sizeof(magic));
+	return file.gcount() == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' &&
+	       magic[3] == 'F';
+}
+
+std::vector<Program*> RuntimeLinker::LoadSystemModulesFor(Program* program) {
+	Common::LockGuard lock(m_mutex);
+
+	std::vector<Program*> loaded;
+	if (m_sys_modules_dir.empty() || program == nullptr || program->dynamic_info == nullptr) {
+		return loaded;
+	}
+
+	// The C library comes from the game (sce_module/libc.prx serves libSceLibcInternal too); a
+	// second one from the console would bring a second heap.
+	static const char* const never[] = {"libc", "libSceLibcInternal"};
+
+	std::vector<Program*> queue {program};
+	while (!queue.empty()) {
+		auto* current = queue.back();
+		queue.pop_back();
+		for (const auto& module: current->dynamic_info->import_modules) {
+			const auto& name = module.name;
+			if (name.empty() || std::find(m_sys_modules_tried.begin(), m_sys_modules_tried.end(),
+			                              name) != m_sys_modules_tried.end()) {
+				continue;
+			}
+			m_sys_modules_tried.push_back(name);
+
+			if (std::any_of(std::begin(never), std::end(never),
+			                [&name](const char* n) { return name == n; })) {
+				continue;
+			}
+			// What the emulator implements itself stays the emulator's.
+			if (m_symbols->HasModule(name)) {
+				continue;
+			}
+			// A module of this name that is loaded already (the game's own sce_module).
+			if (std::any_of(m_programs.begin(), m_programs.end(), [&name](const Program* p) {
+				    return p->dynamic_info != nullptr &&
+				           std::any_of(p->dynamic_info->export_modules.begin(),
+				                       p->dynamic_info->export_modules.end(),
+				                       [&name](const ModuleId& m) { return m.name == name; });
+			    })) {
+				continue;
+			}
+
+			std::filesystem::path file;
+			for (const char* ext: {".prx", ".sprx", ".elf"}) {
+				auto            candidate = m_sys_modules_dir / (name + ext);
+				std::error_code ec;
+				if (std::filesystem::is_regular_file(candidate, ec)) {
+					file = std::move(candidate);
+					break;
+				}
+			}
+			if (file.empty()) {
+				continue;
+			}
+			if (!IsPlainElf(file)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "System module skipped (still encrypted, it has to be a decrypted dump): {}\n",
+				    Common::PathToString(file)));
+				continue;
+			}
+
+			Log::WriteToConsoleAndLog(
+			    fmt::format("System module: loading {} for {}\n", Common::PathToString(file),
+			                Common::PathToString(current->file_name.filename())));
+			auto* sys = LoadProgram(file);
+			// Console modules import far more than the emulator has; what is missing becomes a stub.
+			sys->fail_if_global_not_resolved = false;
+			loaded.push_back(sys);
+			queue.push_back(sys);
+		}
+	}
+	// A module found later is one an earlier module needs, so it starts first.
+	std::reverse(loaded.begin(), loaded.end());
+	return loaded;
+}
+
+void RuntimeLinker::StartSystemModules(const std::vector<Program*>& modules) {
+	for (auto* module: modules) {
+		if (module->dynamic_info != nullptr && module->dynamic_info->init_vaddr != 0) {
+			const int result = StartModule(module, 0, nullptr, nullptr);
+			LOGF("\tsystem module_start() result = %d\n", result);
+		}
+		module->load_count = 1;
+	}
+}
+
 void RuntimeLinker::RelocateProgram(Program* program) {
 	Common::LockGuard lock(m_mutex);
 
@@ -1291,6 +1394,16 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	// The runtime automatically loads libc; other PRXs are requested by the application.
 	const auto libc_path = Libs::LibKernel::FileSystem::GetRealFilename("/app0/sce_module/libc.prx");
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
+	// ArnaSX2: system modules from the user's folder, for what the programs loaded so far import.
+	std::vector<Program*> system_modules;
+	for (auto* p: std::vector<Program*>(m_programs)) {
+		if (p == nullptr || std::find(system_modules.begin(), system_modules.end(), p) !=
+		                        system_modules.end()) {
+			continue;
+		}
+		auto more = LoadSystemModulesFor(p);
+		system_modules.insert(system_modules.begin(), more.begin(), more.end());
+	}
 	RelocateAll();
 
 	if (!game_patch.empty()) {
@@ -1304,6 +1417,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);
 	}
+	StartSystemModules(system_modules);
 
 	LOGF_COLOR(Log::Color::BrightYellow, "---\n--- Execute: %s\n---\n", "Main");
 

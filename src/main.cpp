@@ -26,6 +26,8 @@ static void PrintUsage() {
 	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
+	::printf("  --sys-modules-dir <dir>              Decrypted system modules from your own console,\n"
+	         "                                       used for libraries the emulator lacks.\n");
 	::printf(
 	    "  --addcont <label>[=<dir>]            Add-on (DLC) by entitlement label with its data in\n"
 	    "                                       <dir>, or license only without <dir>. Repeatable.\n");
@@ -314,6 +316,15 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.game_patch = path;
+		} else if (arg == "--sys-modules-dir") {
+			// ArnaSX2
+			const auto path = Common::PathFromUtf8(Common::FixFilenameSlash(value));
+			std::error_code ec;
+			if (!std::filesystem::is_directory(path, ec)) {
+				::printf("--sys-modules-dir must point to an existing folder: %s\n", value.c_str());
+				return false;
+			}
+			options.sys_modules_dir = path;
 		} else if (arg == "--addcont-dir") {
 			if (!options.addcont_dir.empty()) {
 				::printf("--addcont-dir can only be specified once\n");
