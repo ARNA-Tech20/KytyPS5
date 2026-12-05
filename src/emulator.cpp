@@ -182,6 +182,7 @@ void Run(const RunOptions& options) {
 	Loader::AddContentLoad(options.addcont_dir, options.addcont, title_id);
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	Libs::InitAll(rt->Symbols());
+	rt->SetSystemModulesDir(options.sys_modules_dir); // ArnaSX2
 
 	LoadElf(options.elf);
 

@@ -138,6 +138,16 @@ public:
 	void RelocateAll();
 	void RelocateProgram(Program* program);
 
+	// ArnaSX2: a folder of system modules dumped from the user's own console (--sys-modules-dir).
+	// A module is loaded from it only for a library the emulator does not implement at all, so
+	// nothing the emulator already provides is replaced.
+	void SetSystemModulesDir(const std::filesystem::path& dir);
+	// Loads the system modules `program` (and the modules that pulls in) imports and the folder
+	// has. They still need relocating and starting; the list is in the order to start them.
+	std::vector<Program*> LoadSystemModulesFor(Program* program);
+	// Starts modules returned by LoadSystemModulesFor, after relocation.
+	void StartSystemModules(const std::vector<Program*>& modules);
+
 	void  Execute(const std::filesystem::path& game_patch = {});
 	int   StartModule(Program* program, size_t args, const void* argp, module_func_t func);
 	int   StopModule(Program* program, size_t args, const void* argp, module_func_t func);
@@ -181,6 +191,8 @@ private:
 	std::vector<Program*>           m_programs;
 	std::unique_ptr<SymbolDatabase> m_symbols;
 	Common::Mutex                   m_mutex;
+	std::filesystem::path           m_sys_modules_dir;   // ArnaSX2
+	std::vector<std::string>        m_sys_modules_tried; // ArnaSX2: names looked up already
 
 	application_heap_malloc_func_t         m_application_heap_malloc         = nullptr;
 	application_heap_free_func_t           m_application_heap_free           = nullptr;

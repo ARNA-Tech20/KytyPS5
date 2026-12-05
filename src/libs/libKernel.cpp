@@ -1180,7 +1180,11 @@ KernelModule KYTY_SYSV_ABI KernelLoadStartModule(const char* module_file_name, s
 
 	program->dbg_print_reloc = true;
 
+	// ArnaSX2: system modules this module imports, from the user's folder (--sys-modules-dir).
+	const auto system_modules = rt->LoadSystemModulesFor(program);
+
 	rt->RelocateProgram(program);
+	rt->StartSystemModules(system_modules);
 
 	program->load_count = 1;
 	int result = rt->StartModule(program, args, argp, nullptr);
