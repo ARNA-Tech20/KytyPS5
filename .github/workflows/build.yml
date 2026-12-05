@@ -455,7 +455,8 @@ jobs:
     name: Release KytyPS5
     if: >-
       always() &&
-      github.event_name == 'push' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/arnasx2')) &&
       (github.repository == 'KytyPS5/KytyPS5' || github.ref == 'refs/heads/arnasx2') &&
       (needs.windows.result == 'success' ||
        needs.macos.result == 'success' ||
