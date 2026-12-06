@@ -186,7 +186,17 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
-	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+	// ArnaSX2: one store per setting that changes how shaders are built. They all shared one file,
+	// so switching a setting (relaxed float, basic GPU features) discarded every stored shader, and
+	// switching back discarded them again.
+	std::string name = title_id;
+	if (Config::RelaxedShaderFloatEnabled()) {
+		name += "-relaxed";
+	}
+	if (Config::BasicGpuFeaturesEnabled()) {
+		name += "-basic";
+	}
+	return std::filesystem::path("_PipelineCache") / (name + ".shaders");
 }
 
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {

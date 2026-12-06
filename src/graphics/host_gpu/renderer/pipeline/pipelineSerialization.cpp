@@ -6,12 +6,15 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "kytyGitVersion.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
+#include <string_view>
+#include <string>
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -44,6 +47,22 @@ struct Frame {
 // Changes with every build, so records never meet code that encodes them differently. Zero when
 // the executable cannot be found.
 uint64_t BuildStamp() {
+	// ArnaSX2: an official or fork build is identified by its commit, which is the same however
+	// often the program file is copied or repackaged. The file's time is not: a launcher that
+	// ships this emulator inside its own package gives the same binary a new time with every
+	// release, and each one threw the whole shader store away. A source build, a modified tree or
+	// an unknown commit can change without a new commit, so those keep the file time below.
+#if defined(KYTY_OFFICIAL_BUILD) || defined(KYTY_FORK_BUILD)
+	{
+		const std::string_view revision = KYTY_GIT_REVISION;
+		const std::string_view hash     = KYTY_GIT_HASH;
+		if (!revision.empty() && revision != "unknown" && !hash.ends_with("-dirty")) {
+			const std::string identity = std::string(KYTY_BUILD_LABEL) + "\n" + std::string(revision);
+			const auto        stamp    = XXH3_64bits(identity.data(), identity.size());
+			return stamp != 0 ? stamp : 1;
+		}
+	}
+#endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::array<wchar_t, 32768> name {};
 	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
