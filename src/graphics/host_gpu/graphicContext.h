@@ -9,11 +9,17 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <string>
 #include <tuple>
 #include <vector>
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
+
+// ArnaSX2: the shaders built most recently, named in the report when the device is lost. The
+// driver seldom says which draw it could not survive; the newest shaders are the first suspects.
+void        RememberBuiltShader(const char* stage, uint64_t hash, uint64_t id);
+std::string RecentlyBuiltShaders();
 
 struct VulkanImage;
 

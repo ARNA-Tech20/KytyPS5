@@ -20,6 +20,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <fmt/format.h>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <cinttypes>
@@ -79,6 +81,29 @@ void GraphicContext::LogMemoryBudget() const {
 	}
 }
 
+namespace {
+constexpr size_t kRecentShaders = 12;
+std::mutex       g_recent_shaders_mutex;
+std::string      g_recent_shaders[kRecentShaders];
+size_t           g_recent_shaders_next = 0;
+} // namespace
+
+void RememberBuiltShader(const char* stage, uint64_t hash, uint64_t id) {
+	std::scoped_lock lock(g_recent_shaders_mutex);
+	g_recent_shaders[g_recent_shaders_next++ % kRecentShaders] =
+	    fmt::format("{} 0x{:016x} (module 0x{:016x})", stage, hash, id);
+}
+
+std::string RecentlyBuiltShaders() {
+	std::scoped_lock lock(g_recent_shaders_mutex);
+	std::string      text;
+	const auto       count = std::min(g_recent_shaders_next, kRecentShaders);
+	for (size_t back = 1; back <= count; back++) {
+		text += fmt::format("  {}\n", g_recent_shaders[(g_recent_shaders_next - back) % kRecentShaders]);
+	}
+	return text;
+}
+
 void GraphicContext::ReportDeviceLost() const {
 	const auto& device = physical_device_properties;
 	std::string text   = fmt::format(
@@ -130,6 +155,9 @@ void GraphicContext::ReportDeviceLost() const {
 		}
 	} else {
 		text += "Driver fault: this driver does not report fault details\n";
+	}
+	if (const auto shaders = RecentlyBuiltShaders(); !shaders.empty()) {
+		text += "Shaders built last, newest first (MS is a geometry shader):\n" + shaders;
 	}
 	Log::WriteToConsoleAndLog(text);
 }

@@ -31,8 +31,10 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
+#include <mutex>
 #include <ranges>
 #include <span>
+#include <unordered_set>
 #include <spirv-tools/libspirv.hpp>
 #include <utility>
 #include <vector>
@@ -262,6 +264,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	RememberBuiltShader(stage, key.hash, id);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
@@ -659,6 +662,17 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		                         .buffer_format != Prospero::BufferFormat::k32UInt);
 	}
 	if (mesh_active) {
+		// ArnaSX2: --basic-gpu-features also leaves the host mesh stage alone. Guest geometry
+		// shaders run through it, and it is the newest and least exercised part of GPU drivers;
+		// their draws are skipped, like the ones the host cannot run.
+		if (Config::BasicGpuFeaturesEnabled()) {
+			static std::atomic_bool told = false;
+			if (!told.exchange(true, std::memory_order_relaxed)) {
+				Log::WriteToConsoleAndLog(
+				    "Basic GPU features: draws that use a geometry shader are skipped.\n");
+			}
+			return;
+		}
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.output_primitive_id = object_primitive_id;
@@ -668,6 +682,24 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
 		const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
 		                          std::min(mesh.host_subgroup_size, mesh.wave_size);
+		{
+			// ArnaSX2: one line per geometry shader, so a log that ends in a lost device shows
+			// what the last one asked of the host and what the host allows.
+			static std::mutex                   seen_mutex;
+			static std::unordered_set<uint64_t> seen;
+			std::scoped_lock                    lock(seen_mutex);
+			if (seen.insert(vertex_params[0].hash).second) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Geometry shader 0x{:016x}: {} threads (host limit {}), {} vertices (limit "
+				    "{}), {} primitives (limit {}), {} bytes shared (limit {}), wave {} on "
+				    "subgroups of {}; host output memory limit {} bytes, {} components\n",
+				    vertex_params[0].hash, host_threads, limits.maxMeshWorkGroupInvocations,
+				    mesh.max_vertices, limits.maxMeshOutputVertices, mesh.max_primitives,
+				    limits.maxMeshOutputPrimitives, mesh.lds_size_dwords * sizeof(uint32_t),
+				    limits.maxMeshSharedMemorySize, mesh.wave_size, mesh.host_subgroup_size,
+				    limits.maxMeshOutputMemorySize, limits.maxMeshOutputComponents));
+			}
+		}
 		if (host_threads > limits.maxMeshWorkGroupInvocations ||
 		    host_threads > limits.maxMeshWorkGroupSize[0] ||
 		    mesh.max_vertices > limits.maxMeshOutputVertices ||

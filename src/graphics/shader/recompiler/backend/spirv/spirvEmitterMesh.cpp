@@ -153,14 +153,53 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.builder.AllocateId());
+	// ArnaSX2: shared memory starts undefined. The guest's allocation request is stored by
+	// invocation 0 only, so that invocation clears the pair first: a group whose guest code sends
+	// no request then emits nothing instead of whatever the memory held.
+	{
+		// Guest thread 0 is the first lane of host invocation 0, as in EmitMeshAllocate.
+		state.lane_half  = 0;
+		const auto first = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), first,
+		                          EmitLocalInvocationIndex(state), ConstantU32(state, 0));
+		EmitIfCondition(state, first, [&] {
+			for (uint32_t field = 0; field < 2; field++) {
+				state.builder.AddFunction(
+				    spv::OpStore,
+				    MeshElement(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+				                TypeU32(state), ConstantU32(state, field)),
+				    ConstantU32(state, 0));
+			}
+		});
+	}
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
-	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 0));
-	const auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 1));
+	// ArnaSX2: a count above the declared maximum is undefined behaviour for the host (the
+	// output arrays have exactly that many elements), and some drivers answer it by losing the
+	// device. The request has room for more than the maxima, so hold it to them.
+	const auto& limits     = state.input_info.vertex->mesh;
+	const auto  vertices   = EmitUMin32(
+	     state,
+	     MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, TypeU32(state),
+	              ConstantU32(state, 0)),
+	     ConstantU32(state, limits.max_vertices));
+	const auto requested_primitives = EmitUMin32(
+	    state,
+	    MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, TypeU32(state),
+	             ConstantU32(state, 1)),
+	    ConstantU32(state, limits.max_primitives));
+	// A primitive needs vertices to point at: with none emitted, none are drawn.
+	const auto no_vertices = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), no_vertices, vertices,
+	                          ConstantU32(state, 0));
+	const auto primitives = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelect, TypeU32(state), primitives, no_vertices,
+	                          ConstantU32(state, 0), requested_primitives);
+	// The last vertex a primitive may name. Only read where primitives is not 0, so it cannot wrap.
+	const auto last_vertex =
+	    EmitBinaryU32(state, spv::OpISub, vertices, ConstantU32(state, 1));
 	state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
 	                          primitives); // OpSetMeshOutputsEXT
 	for (uint32_t half = 0; half < state.lane_count; half++) {
@@ -200,10 +239,12 @@ void EmitMeshEntryPoint(EmitterState& state) {
 			const auto type = MeshPrimitiveType(state);
 			uint32_t   vertex[3] {};
 			for (uint32_t component = 0; component < size; component++) {
-				vertex[component] = state.builder.AllocateId();
+				const auto raw = state.builder.AllocateId();
 				state.builder.AddFunction(
-				    spv::OpBitFieldUExtract, TypeU32(state), vertex[component], packed,
+				    spv::OpBitFieldUExtract, TypeU32(state), raw, packed,
 				    ConstantU32(state, component * 10u), ConstantU32(state, 9));
+				// ArnaSX2: the field can name up to 511; keep it on a vertex that was emitted.
+				vertex[component] = EmitUMin32(state, raw, last_vertex);
 			}
 			auto primitive = vertex[0];
 			if (size > 1u) {
