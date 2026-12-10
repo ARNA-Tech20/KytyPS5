@@ -2666,6 +2666,111 @@ bool TestWindowsBackingViewModes() {
 	}
 	return VirtualFree(placeholder, 0, MEM_RELEASE) != 0 && valid;
 }
+
+// The backing is reserved up front and committed as it is first mapped. This checks, against the
+// real operating system, that a commit made through the alias serves every view of those offsets,
+// that it outlives the views, and that nothing else is committed along the way.
+bool TestWindowsBackingLazyCommit() {
+	constexpr uint64_t mib    = 1024ull * 1024ull;
+	constexpr uint64_t size   = 16 * mib;
+	constexpr uint64_t narrow = 0x10000;
+	constexpr uint64_t wide   = 0x20000;
+	constexpr uint64_t offset = 6 * mib + narrow;
+	GuestBackingStore  backing(size);
+	const auto         alias = backing.GetBackingBase();
+	const auto         state = [alias](uint64_t backing_offset) -> DWORD {
+        MEMORY_BASIC_INFORMATION info {};
+        const auto*              address = reinterpret_cast<const void*>(alias + backing_offset);
+        return VirtualQuery(address, &info, sizeof(info)) != 0 ? info.State : 0;
+	};
+	const auto word = [](uint64_t address) {
+		return reinterpret_cast<volatile uint32_t*>(address);
+	};
+	const auto reserve = [](uint64_t bytes) {
+		return reinterpret_cast<uint64_t>(VirtualAlloc2(GetCurrentProcess(), nullptr, bytes,
+		                                                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+		                                                PAGE_NOACCESS, nullptr, 0));
+	};
+	const auto first  = reserve(narrow);
+	const auto second = reserve(narrow);
+	const auto third  = reserve(wide);
+	if (first == 0 || second == 0 || third == 0) {
+		return false;
+	}
+
+	bool valid = backing.GetCommittedSize() == 0 && state(0) == MEM_RESERVE &&
+	             state(offset) == MEM_RESERVE && state(size - narrow) == MEM_RESERVE;
+
+	// Mapping commits the 2 MB around the range and nothing else; new pages read as zero.
+	valid = valid && backing.MapFixed(first, narrow, offset, VirtualMemory::Mode::ReadWrite);
+	valid = valid && backing.GetCommittedSize() == 2 * mib && state(offset) == MEM_COMMIT &&
+	        state(6 * mib) == MEM_COMMIT && state(8 * mib - narrow) == MEM_COMMIT &&
+	        state(0) == MEM_RESERVE && state(4 * mib) == MEM_RESERVE &&
+	        state(8 * mib) == MEM_RESERVE;
+	if (valid) {
+		valid        = *word(first) == 0 && *word(first + narrow - 4) == 0;
+		*word(first) = 0x12345678u;
+		valid        = valid && *word(alias + offset) == 0x12345678u;
+	}
+
+	// A second view of the same offsets sees the same bytes and commits nothing more.
+	valid = valid && backing.MapFixed(second, narrow, offset, VirtualMemory::Mode::Read);
+	valid = valid && *word(second) == 0x12345678u && backing.GetCommittedSize() == 2 * mib;
+	if (valid) {
+		*word(alias + offset + 4) = 0x9abcdef0u;
+		valid = *word(first + 4) == 0x9abcdef0u && *word(second + 4) == 0x9abcdef0u;
+	}
+
+	// The commit and the bytes outlive the views.
+	if (valid) {
+		backing.Unmap(first, narrow);
+		backing.Unmap(second, narrow);
+		valid = state(offset) == MEM_COMMIT && *word(alias + offset) == 0x12345678u &&
+		        backing.GetCommittedSize() == 2 * mib;
+	}
+
+	// Clearing a span that is only partly committed clears that part and commits nothing.
+	if (valid) {
+		backing.ZeroRange(4 * mib, 6 * mib);
+		valid = *word(alias + offset) == 0 && *word(alias + offset + 4) == 0 &&
+		        state(4 * mib) == MEM_RESERVE && state(8 * mib) == MEM_RESERVE &&
+		        backing.GetCommittedSize() == 2 * mib;
+	}
+
+	// A range across a chunk boundary commits only the chunk that was not there yet, and a view
+	// mapped again over committed backing finds what was written.
+	valid =
+	    valid && backing.MapFixed(third, wide, 8 * mib - narrow, VirtualMemory::Mode::ReadWrite);
+	valid = valid && backing.GetCommittedSize() == 4 * mib && state(8 * mib) == MEM_COMMIT &&
+	        state(10 * mib - narrow) == MEM_COMMIT && state(10 * mib) == MEM_RESERVE;
+	if (valid) {
+		valid                 = *word(third) == 0 && *word(third + narrow) == 0;
+		*word(third + narrow) = 0x0badf00du;
+		backing.Unmap(third, wide);
+		valid = valid &&
+		        backing.MapFixed(third, wide, 8 * mib - narrow, VirtualMemory::Mode::ReadWrite) &&
+		        *word(third + narrow) == 0x0badf00du && backing.GetCommittedSize() == 4 * mib;
+		if (valid) {
+			backing.Unmap(third, wide);
+		}
+	}
+
+	// The last, partial chunk of a backing that is not a multiple of the chunk size.
+	if (valid) {
+		GuestBackingStore odd(3 * mib);
+		valid = odd.MapFixed(first, narrow, 3 * mib - narrow, VirtualMemory::Mode::ReadWrite) &&
+		        odd.GetCommittedSize() == mib && *word(first + narrow - 4) == 0;
+		if (valid) {
+			*word(first + narrow - 4) = 1;
+			odd.Unmap(first, narrow);
+		}
+	}
+
+	const bool released = VirtualFree(reinterpret_cast<void*>(first), 0, MEM_RELEASE) != 0 &&
+	                      VirtualFree(reinterpret_cast<void*>(second), 0, MEM_RELEASE) != 0 &&
+	                      VirtualFree(reinterpret_cast<void*>(third), 0, MEM_RELEASE) != 0;
+	return valid && released;
+}
 #endif
 
 bool TestGuestFreeRangeBounds() {

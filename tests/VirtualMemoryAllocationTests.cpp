@@ -69,6 +69,7 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 namespace Libs::LibKernel::Memory {
 bool TestWindowsBackingViewModes();
+bool TestWindowsBackingLazyCommit();
 }
 #endif
 
@@ -2554,6 +2555,13 @@ void TestWindowsBackingViewPermissions() {
 	const char* test = "WindowsBackingViewPermissions";
 	Check(test, Libs::LibKernel::Memory::TestWindowsBackingViewModes(),
 	      "backing view permissions differ from the requested mode");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+void TestWindowsBackingCommitsOnFirstMap() {
+	const char* test = "WindowsBackingCommitsOnFirstMap";
+	Check(test, Libs::LibKernel::Memory::TestWindowsBackingLazyCommit(),
+	      "guest backing was not committed exactly where and when it was first mapped");
 	std::printf("[host]    %-48s ok\n", test);
 }
 #endif
@@ -7012,6 +7020,7 @@ int main(int argc, char** argv) {
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestWindowsBackingViewPermissions);
+	RunTest(TestWindowsBackingCommitsOnFirstMap);
 #endif
 	RunTest(TestDirectMappingNamesTypesAndValidation);
 	RunTest(TestBatchMappingOperationsAndPartialFailure);

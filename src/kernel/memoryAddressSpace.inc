@@ -37,15 +37,17 @@ public:
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// Reserved, not committed: Windows charges committed memory against RAM plus the paging
+		// file whether or not it is ever touched, and a game maps a fraction of the console's
+		// memory at a time. EnsureCommitted commits a range the first time it is mapped.
 		m_handle = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
 		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
 		if (m_handle == nullptr) {
-			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
-			     ". Windows commits\n"
-			     "this up front, so the paging file is usually what needs to be larger.\n",
+			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32 "\n",
 			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
 		}
+		m_committed.assign((m_size + CommitChunk - 1u) / CommitChunk, false);
 		m_backing_base = static_cast<uint8_t*>(
 		    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
 		if (m_backing_base == nullptr) {
@@ -114,8 +116,26 @@ public:
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 
+	// How much of the backing the host has been asked to provide so far. Everywhere but Windows
+	// the host provides pages as they are touched, so there this is the whole size.
+	[[nodiscard]] uint64_t GetCommittedSize() const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return m_committed_bytes.load(std::memory_order_relaxed);
+#else
+		return m_size;
+#endif
+	}
+
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// Backing that was never committed reads as zero once it is, so only what is committed
+		// needs clearing.
+		ForEachCommittedRun(backing_offset, size, [this](uint64_t offset, uint64_t bytes) {
+			std::memset(m_backing_base + offset, 0, bytes);
+		});
+#else
 		std::memset(m_backing_base + backing_offset, 0, size);
+#endif
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		g_test_backing_bytes_zeroed += size;
 #endif
@@ -181,6 +201,7 @@ public:
 		}
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		EnsureCommitted(backing_offset, size);
 		if (!ReplacePlaceholderView(vaddr, size, backing_offset, mode, failure_reason)) {
 			return false;
 		}
@@ -402,7 +423,70 @@ private:
 		return UnmapViewOfFile2(GetCurrentProcess(), vaddr, MEM_PRESERVE_PLACEHOLDER) != 0;
 	}
 
-	HANDLE m_handle = nullptr;
+	// Commit is a property of the section, not of a view: pages committed through the writable
+	// alias are there for every view of the same offsets, mapped before or after, and stay
+	// committed for the section's lifetime. Chunks keep the system calls few.
+	static constexpr uint64_t CommitChunk = 2ull * 1024ull * 1024ull;
+
+	void EnsureCommitted(uint64_t backing_offset, uint64_t size) {
+		EXIT_IF(size == 0 || backing_offset > m_size || size > m_size - backing_offset);
+		std::scoped_lock lock(m_commit_mutex);
+		const auto       last = (backing_offset + size - 1u) / CommitChunk;
+		for (auto chunk = backing_offset / CommitChunk; chunk <= last;) {
+			if (m_committed[chunk]) {
+				++chunk;
+				continue;
+			}
+			auto stop = chunk + 1u;
+			while (stop <= last && !m_committed[stop]) {
+				++stop;
+			}
+			const auto start = chunk * CommitChunk;
+			const auto bytes = std::min(stop * CommitChunk, m_size) - start;
+			if (VirtualAlloc(m_backing_base + start, bytes, MEM_COMMIT, PAGE_READWRITE) ==
+			    nullptr) {
+				const auto     error = static_cast<uint32_t>(GetLastError());
+				MEMORYSTATUSEX status {};
+				status.dwLength = sizeof(status);
+				GlobalMemoryStatusEx(&status);
+				EXIT("Windows could not provide %" PRIu64
+				     " MB more memory for the game (error %" PRIu32 "): %" PRIu64
+				     " MB of guest memory is in use, and Windows has %" PRIu64
+				     " MB left to hand out of %" PRIu64 " MB (RAM plus paging file).\n"
+				     "Close other programs, or let Windows manage the paging file size.\n",
+				     bytes >> 20u, error, m_committed_bytes.load(std::memory_order_relaxed) >> 20u,
+				     static_cast<uint64_t>(status.ullAvailPageFile) >> 20u,
+				     static_cast<uint64_t>(status.ullTotalPageFile) >> 20u);
+			}
+			std::fill(m_committed.begin() + static_cast<std::ptrdiff_t>(chunk),
+			          m_committed.begin() + static_cast<std::ptrdiff_t>(stop), true);
+			m_committed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+			chunk = stop;
+		}
+	}
+
+	// Calls run(offset, bytes) for the committed parts of the range.
+	template <typename Run>
+	void ForEachCommittedRun(uint64_t backing_offset, uint64_t size, Run&& run) {
+		if (size == 0) {
+			return;
+		}
+		EXIT_IF(backing_offset > m_size || size > m_size - backing_offset);
+		std::scoped_lock lock(m_commit_mutex);
+		const auto       end = backing_offset + size;
+		for (auto offset = backing_offset; offset < end;) {
+			const auto chunk_end = std::min(end, (offset / CommitChunk + 1u) * CommitChunk);
+			if (m_committed[offset / CommitChunk]) {
+				run(offset, chunk_end - offset);
+			}
+			offset = chunk_end;
+		}
+	}
+
+	HANDLE                m_handle = nullptr;
+	std::mutex            m_commit_mutex;
+	std::vector<bool>     m_committed;
+	std::atomic<uint64_t> m_committed_bytes {0};
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	static int GetProtect(VirtualMemory::Mode mode) {
 		switch (mode) {
@@ -499,6 +583,7 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
+	[[nodiscard]] uint64_t GetBackingCommittedSize() const { return m_backing->GetCommittedSize(); }
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {
 		m_backing->ZeroRange(backing_offset, size);
