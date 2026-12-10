@@ -47,6 +47,10 @@ struct GuestInstructionPatchResult {
 	uint64_t               control_flow_memory_instruction_count    = 0;
 	uint64_t               unrelocatable_memory_instruction_count   = 0;
 	uint64_t               indirect_red_zone_function_count         = 0;
+	// ArnaSX: EXTRQ/INSERTQ found in code the walk from a function's start did not reach, and how
+	// many of them were moved to a trampoline. The rest still trap where they stand.
+	uint64_t               unreached_bit_field_count           = 0;
+	uint64_t               protected_unreached_bit_field_count = 0;
 	InstructionPatchCounts reciprocal_sqrt;
 	InstructionPatchCounts extrq;
 	InstructionPatchCounts insertq;
@@ -60,6 +64,10 @@ struct GuestInstructionPatchResult {
 void RegisterGuestInstructionPatchModule(void* module_ptr, uint64_t module_size,
                                          void* trampoline_area_ptr, uint64_t trampoline_area_size);
 void UnregisterGuestInstructionPatchModule(void* module_ptr);
+
+// ArnaSX: true when an instruction that trapped at this address is one the patcher left in a
+// module's own code. On Windows such a trap overwrites the guest red zone of the function it is in.
+bool IsUnprotectedInstructionTrap(uint64_t instruction_addr);
 
 // Apply enabled instruction fixes using native trampolines or safe trap fallbacks. A nonzero
 // tsc_multiplier rewrites RDTSC/RDTSCP to return host TSC * tsc_multiplier >> 32.

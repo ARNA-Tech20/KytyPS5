@@ -2,14 +2,15 @@
 
 #include "common/common.h"
 #include "common/logging/log.h"
+#include "loader/guestInstructionPatcher.h"
 
 #include <Zydis/Zydis.h>
 #include <atomic>
 #include <bit>
+#include <cpuid.h>
 #include <cstring>
 #include <emmintrin.h>
 #include <xmmintrin.h>
-#include <cpuid.h>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
@@ -829,6 +830,45 @@ static bool TryEmulateReciprocalSquareRoot(Context& context) {
 	return true;
 }
 
+// ArnaSX: names each place where an instruction trapped inside a module's own code, that is, one
+// the patcher did not find when the module was loaded. On Windows the exception that got us here
+// was written over the 128 bytes below RSP; a function that keeps locals there has lost them, and
+// whatever goes wrong afterwards may trace back to this line.
+static std::atomic<uint64_t> g_unprotected_traps {0};
+
+static void NoteUnprotectedTrap(uint64_t rip) {
+	constexpr size_t             MaxSites = 48;
+	static std::atomic<uint64_t> sites[MaxSites];
+	if (!Loader::IsUnprotectedInstructionTrap(rip)) {
+		return;
+	}
+	const auto count = g_unprotected_traps.fetch_add(1, std::memory_order_relaxed) + 1;
+	for (auto& site: sites) {
+		uint64_t seen = site.load(std::memory_order_relaxed);
+		if (seen == rip) {
+			return;
+		}
+		if (seen == 0 && site.compare_exchange_strong(seen, rip, std::memory_order_relaxed)) {
+			ZydisDisassembledInstruction text {};
+			const bool                   decoded = ZYAN_SUCCESS(ZydisDisassembleIntel(
+                ZYDIS_MACHINE_MODE_LONG_64, rip, reinterpret_cast<const void*>(rip),
+                ZYDIS_MAX_INSTRUCTION_LENGTH, &text));
+			Log::WriteToConsoleAndLog(
+			    fmt::format("AMD CPU compatibility: unprotected trap at 0x{:x} ({}), trap number {}"
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			                "; the 128 bytes below the stack pointer were overwritten\n",
+#else
+			                "\n",
+#endif
+			                rip, decoded ? text.text : "?", count));
+			return;
+		}
+		if (seen == rip) { // another thread recorded this place first
+			return;
+		}
+	}
+}
+
 bool TryEmulate(void* native_context) {
 	if (native_context == nullptr) {
 		return false;
@@ -844,12 +884,21 @@ bool TryEmulate(void* native_context) {
 #else
 	Context context {static_cast<ucontext_t*>(native_context)};
 #endif
-	return TryEmulateReciprocalSquareRoot(context) || TryEmulateMonitorxMwaitx(context) ||
-	       TryEmulateSse4a(context) ||
+	const uint64_t rip      = context.Rip();
+	const bool     emulated = TryEmulateReciprocalSquareRoot(context) ||
+	                      TryEmulateMonitorxMwaitx(context) || TryEmulateSse4a(context) ||
 #if !defined(__APPLE__)
-	       TryEmulateShaNi(context) ||
+	                      TryEmulateShaNi(context) ||
 #endif
-	       TryEmulateCpuExtensions(context);
+	                      TryEmulateCpuExtensions(context);
+	if (emulated) {
+		NoteUnprotectedTrap(rip);
+	}
+	return emulated;
+}
+
+uint64_t UnprotectedTrapCount() {
+	return g_unprotected_traps.load(std::memory_order_relaxed);
 }
 
 void CompleteLoad(void* native_context, size_t length, uint32_t value) {

@@ -624,6 +624,60 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// ArnaSX: where each game module sits, kept so the crash report can name the module an address
+// belongs to without taking the linker's lock (the thread that crashed may be holding it).
+namespace {
+struct ModuleNote {
+	std::atomic<uint64_t> start {0};
+	std::atomic<uint64_t> end {0};
+	char                  name[56] {};
+};
+constexpr size_t    MaxModuleNotes = 512;
+ModuleNote          g_module_notes[MaxModuleNotes];
+std::atomic<size_t> g_module_note_count {0};
+
+void NoteModuleLoaded(uint64_t start, uint64_t size, const std::string& name) {
+	const size_t index = g_module_note_count.load(std::memory_order_relaxed);
+	if (index >= MaxModuleNotes || size == 0) {
+		return;
+	}
+	auto& note = g_module_notes[index];
+	std::snprintf(note.name, sizeof(note.name), "%s", name.c_str());
+	note.start.store(start, std::memory_order_relaxed);
+	note.end.store(start + size, std::memory_order_relaxed);
+	g_module_note_count.store(index + 1, std::memory_order_release);
+}
+
+void NoteModuleUnloaded(uint64_t start) {
+	const size_t count = g_module_note_count.load(std::memory_order_acquire);
+	for (size_t i = 0; i < count; i++) {
+		if (g_module_notes[i].start.load(std::memory_order_relaxed) == start) {
+			g_module_notes[i].end.store(0, std::memory_order_relaxed);
+		}
+	}
+}
+
+const ModuleNote* FindModuleNote(uint64_t addr) {
+	const size_t count = g_module_note_count.load(std::memory_order_acquire);
+	for (size_t i = 0; i < count; i++) {
+		const auto& note = g_module_notes[i];
+		if (addr >= note.start.load(std::memory_order_relaxed) &&
+		    addr < note.end.load(std::memory_order_relaxed)) {
+			return &note;
+		}
+	}
+	return nullptr;
+}
+
+// " eboot.bin+0x3f63ac0" for an address inside a module, nothing otherwise.
+void PrintModuleOffset(uint64_t addr) {
+	if (const auto* note = FindModuleNote(addr); note != nullptr) {
+		std::printf(" %s+0x%" PRIx64, note->name,
+		            addr - note->start.load(std::memory_order_relaxed));
+	}
+}
+} // namespace
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -673,6 +727,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		std::printf("--- Guest fault context ---\n");
 		std::printf("thread: %s\n", thread_name);
+		std::printf("pc: %016" PRIx64, info->exception_address);
+		PrintModuleOffset(info->exception_address);
+		std::printf("\n");
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -696,6 +753,54 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			std::printf("\n");
 		}
+		// ArnaSX: what is needed to follow a bad pointer back to where it came from.
+		// Code leading up to the fault (the window above starts only 48 bytes before it).
+		if (IsReadableRange(info->exception_address - 256, 208)) {
+			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 256);
+			std::printf("code before (pc-256 .. pc-48):");
+			for (int i = 0; i < 208; i++) {
+				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
+			}
+			std::printf("\n");
+		}
+		// The memory each register points at.
+		{
+			const std::pair<const char*, uint64_t> registers[] = {
+			    {"rax", info->rax}, {"rbx", info->rbx}, {"rcx", info->rcx}, {"rdx", info->rdx},
+			    {"rsi", info->rsi}, {"rdi", info->rdi}, {"rbp", info->rbp}, {"r8", info->r8},
+			    {"r9", info->r9},   {"r10", info->r10}, {"r11", info->r11}, {"r12", info->r12},
+			    {"r13", info->r13}, {"r14", info->r14}, {"r15", info->r15}};
+			for (const auto& [name, value]: registers) {
+				const uint64_t base = value & ~uint64_t {7};
+				if (base < 0x10000 || !IsReadableRange(base, 8 * sizeof(uint64_t))) {
+					continue;
+				}
+				const auto* memory = reinterpret_cast<const uint64_t*>(base);
+				std::printf("[%s]", name);
+				PrintModuleOffset(value);
+				std::printf(":");
+				for (int i = 0; i < 8; i++) {
+					std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", memory[i]);
+				}
+				std::printf("\n");
+			}
+		}
+		// Stack values that point into a module: the way the thread got here.
+		if (IsReadableRange(info->rsp, 512 * sizeof(uint64_t))) {
+			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+			std::printf("module addresses on the stack:\n");
+			int shown = 0;
+			for (int i = 0; i < 512 && shown < 40; i++) {
+				if (FindModuleNote(stack[i]) != nullptr) {
+					std::printf(" [rsp+0x%03x] %016" PRIx64, i * 8, stack[i]);
+					PrintModuleOffset(stack[i]);
+					std::printf("\n");
+					shown++;
+				}
+			}
+		}
+		std::printf("instruction traps the loader had not prepared for: %" PRIu64 "\n",
+		            Loader::X64InstructionEmulator::UnprotectedTrapCount());
 		std::fflush(stdout);
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
@@ -1846,6 +1951,8 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			    module_name));
 		}
 		GuestInstructionPatchResult totals {};
+		uint64_t                    unreached_found     = 0;
+		uint64_t                    unreached_protected = 0;
 		for (const auto& [segment_addr, segment_size]: executable_segments) {
 			const auto result = PatchGuestInstructions(
 			    segment_addr, segment_size, function_starts, protect_memory_faults, emulate_amd,
@@ -1858,6 +1965,8 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			totals.clzero += result.clzero;
 			totals.monitor_wait += result.monitor_wait;
 			totals.rdtsc += result.rdtsc;
+			unreached_found += result.unreached_bit_field_count;
+			unreached_protected += result.protected_unreached_bit_field_count;
 			if (protect_memory_faults) {
 				LOGF("Windows guest red-zone patching: %s, functions=%" PRIu64 ", red_zone=%" PRIu64
 				     ", memory=%" PRIu64 ", patched=%" PRIu64 ", short=%" PRIu64 ", stack=%" PRIu64
@@ -1899,12 +2008,23 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			                                         : "patched";
 			Log::WriteToConsoleAndLog(
 			    fmt::format("AMD CPU compatibility: {} {} ({})\n", module_name, status, details));
+			if (unreached_found != 0) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "AMD CPU compatibility: {} has {} EXTRQ/INSERTQ in code that is only entered "
+				    "through jump tables or exception handlers; {} moved out of the way, {} left "
+				    "in place\n",
+				    module_name, unreached_found, unreached_protected,
+				    unreached_found - unreached_protected));
+			}
 		}
 	}
 
 	if (!is_shared) {
 		g_tls_main_program = program;
 	}
+
+	NoteModuleLoaded(program->base_vaddr, program->base_size,
+	                 Common::PathToString(program->file_name.filename()));
 
 	LOGF("entry = 0x%016" PRIx64 "\n", program->elf->GetEntry() + program->base_vaddr);
 }
@@ -1926,6 +2046,7 @@ void RuntimeLinker::DeleteProgram(Program* p) {
 		if (program->instruction_trampoline_size != 0) {
 			UnregisterGuestInstructionPatchModule(reinterpret_cast<void*>(program->base_vaddr));
 		}
+		NoteModuleUnloaded(program->base_vaddr);
 		EXIT_IF(
 		    !Libs::LibKernel::Memory::FreeGuestMemory(program->base_vaddr, program->mapped_size));
 		Libs::LibKernel::Memory::ReleaseFlexibleMemory(program->flexible_size);

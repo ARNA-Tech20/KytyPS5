@@ -57,6 +57,18 @@ struct PatchModule {
 
 static std::map<u64, PatchModule> g_patch_modules;
 
+// ArnaSX: what the exception handler needs to tell a trap the patcher arranged (an instruction it
+// left in place on purpose, having checked that no red-zone byte is in use there) from one it never
+// saw. Kept apart from g_patch_modules, which is only safe to read while modules are not loading.
+static std::mutex                       g_trap_sites_mutex;
+static std::vector<std::pair<u64, u64>> g_module_ranges;
+static std::unordered_set<u64>          g_arranged_trap_sites;
+
+static void NoteArrangedTrapSite(uintptr_t address) {
+	std::scoped_lock lock {g_trap_sites_mutex};
+	g_arranged_trap_sites.insert(address);
+}
+
 static PatchModule* GetContainingModule(const void* ptr) {
 	auto upper = g_patch_modules.upper_bound(reinterpret_cast<u64>(ptr));
 	if (upper == g_patch_modules.begin()) {
@@ -1084,6 +1096,7 @@ void TrapUnrelocatedInstructions(const PatchModule& module, const DecodedFunctio
 		}
 		MarkInstructionTrap(reinterpret_cast<u8*>(address), decoded.instruction,
 		                    rewrite.replacement);
+		NoteArrangedTrapSite(address);
 		++ReplacementCounts(result, rewrite.replacement).trapped;
 	}
 }
@@ -1570,6 +1583,130 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 }
 } // namespace
 
+// ArnaSX: EXTRQ and INSERTQ in code the walk from a function's start never reached.
+//
+// DecodeFunction follows jumps from the first instruction. Whatever is only entered through a jump
+// table it cannot resolve, through an exception landing pad, or after an instruction it cannot
+// decode stays unseen, and an EXTRQ/INSERTQ in there used to be left as it was. On a host without
+// SSE4a it then raised #UD where it stood. On Windows the kernel builds the exception frame right
+// below RSP, over the 128 bytes a SysV leaf function keeps its locals in, so the function carried
+// on with locals that had been overwritten: silent corruption that surfaces somewhere else, later.
+//
+// What the walk left out is decoded here in a straight line from the end of the code that was
+// reached, and each bit-field instruction that can hold a near jump (the immediate forms can) is
+// moved to a trampoline that keeps clear of the red zone. Nothing is known about which of these
+// instructions are jump targets, so only the instruction itself is replaced, never its neighbours.
+namespace {
+
+bool MayHoldBitFieldInstruction(uintptr_t start, uintptr_t end) {
+	// 66/F2 [REX] 0F 78|79
+	const auto* code = reinterpret_cast<const u8*>(start);
+	const auto  size = static_cast<size_t>(end - start);
+	for (size_t i = 1; i + 1 < size; ++i) {
+		if (code[i] != 0x0f || (code[i + 1] != 0x78 && code[i + 1] != 0x79)) {
+			continue;
+		}
+		size_t prefix = i - 1;
+		if ((code[prefix] & 0xf0u) == 0x40u) {
+			if (prefix == 0) {
+				continue;
+			}
+			--prefix;
+		}
+		if (code[prefix] == 0x66 || code[prefix] == 0xf2) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Instructions a compiler does not put in a game's code. Meeting one means the bytes being decoded
+// are not code, or are not being read from an instruction's first byte.
+bool IsUnlikelyInGuestCode(const ZydisDecodedInstruction& instruction) {
+	if ((instruction.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) != 0 ||
+	    instruction.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) {
+		return true;
+	}
+	switch (instruction.meta.category) {
+		case ZYDIS_CATEGORY_IO:
+		case ZYDIS_CATEGORY_IOSTRINGOP: return true;
+		default: break;
+	}
+	switch (instruction.mnemonic) {
+		case ZYDIS_MNEMONIC_INT:
+		case ZYDIS_MNEMONIC_INT1:
+		case ZYDIS_MNEMONIC_INTO: return true;
+		default: return false;
+	}
+}
+
+void ProtectUnreachedBitFieldInstructions(PatchModule* module, const DecodedFunction& function,
+                                          uintptr_t function_start, uintptr_t function_end,
+                                          GuestInstructionPatchResult& result) {
+	DecodedFunction                         unreached;
+	std::map<uintptr_t, InstructionRewrite> sites;
+
+	const auto sweep = [&](uintptr_t gap_start, uintptr_t gap_end) {
+		if (!MayHoldBitFieldInstruction(gap_start, gap_end)) {
+			return;
+		}
+		std::vector<DecodedCodeInstruction> found;
+		for (uintptr_t address = gap_start; address < gap_end;) {
+			auto decoded = DecodeCodeInstruction(address, gap_end);
+			// One byte that is not believable code and nothing in this stretch is touched: a
+			// patch written over bytes that were not an instruction would do the damage this
+			// pass exists to prevent.
+			if (decoded.instruction.length == 0 || IsUnlikelyInGuestCode(decoded.instruction)) {
+				return;
+			}
+			if (IsSupportedBitFieldInstruction(decoded)) {
+				found.push_back(decoded);
+			}
+			address += decoded.instruction.length;
+		}
+		for (auto& decoded: found) {
+			// Nothing is known about the stack here: treat every red-zone byte as in use.
+			decoded.red_zone_live.set();
+			const auto replacement = decoded.instruction.mnemonic == ZYDIS_MNEMONIC_EXTRQ
+			                             ? InstructionReplacement::ExtractQ
+			                             : InstructionReplacement::InsertQ;
+			++ReplacementCounts(result, replacement).found;
+			++result.unreached_bit_field_count;
+			sites[decoded.address].replacement = replacement;
+			unreached.instructions.emplace(decoded.address, decoded);
+		}
+	};
+
+	uintptr_t cursor = function_start;
+	for (const auto& [address, decoded]: function.instructions) {
+		if (address < function_start) {
+			continue;
+		}
+		if (address >= function_end) {
+			break;
+		}
+		if (address > cursor) {
+			sweep(cursor, address);
+		}
+		cursor = std::max(cursor, address + decoded.instruction.length);
+	}
+	if (cursor < function_end) {
+		sweep(cursor, function_end);
+	}
+	if (sites.empty()) {
+		return;
+	}
+
+	// With this set, RelocateGuestInstructions replaces a site only when the instruction alone
+	// holds the jump, and records every other site as unsupported without touching it.
+	unreached.has_indirect_branch = true;
+	const auto patched_before     = module->patched.size();
+	RelocateGuestInstructions(module, unreached, sites, result, 0);
+	result.protected_unreached_bit_field_count += module->patched.size() - patched_before;
+}
+
+} // namespace
+
 GuestInstructionHostFeatures GetGuestInstructionHostFeatures() {
 	static const auto features = [] {
 		const Xbyak::util::Cpu cpu;
@@ -1656,6 +1793,10 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 		if (!rewrite_sites.empty()) {
 			RelocateGuestInstructions(module, function, rewrite_sites, result, tsc_multiplier);
 			TrapUnrelocatedInstructions(*module, function, rewrite_sites, result);
+		}
+		if (emulate_amd && !host_features.sse4a) {
+			ProtectUnreachedBitFieldInstructions(module, function, function_start, function_end,
+			                                     result);
 		}
 	}
 	const auto trampoline_addr =
@@ -1853,10 +1994,36 @@ void RegisterGuestInstructionPatchModule(void* module_ptr, uint64_t module_size,
 	                        std::forward_as_tuple(static_cast<u8*>(module_ptr), module_size,
 	                                              static_cast<u8*>(trampoline_area_ptr),
 	                                              trampoline_area_size));
+	std::scoped_lock lock {g_trap_sites_mutex};
+	std::erase_if(g_module_ranges,
+	              [module_addr](const auto& range) { return range.first == module_addr; });
+	g_module_ranges.emplace_back(module_addr, module_addr + module_size);
 }
 
 void UnregisterGuestInstructionPatchModule(void* module_ptr) {
-	g_patch_modules.erase(reinterpret_cast<u64>(module_ptr));
+	const auto module_addr = reinterpret_cast<u64>(module_ptr);
+	g_patch_modules.erase(module_addr);
+	std::scoped_lock lock {g_trap_sites_mutex};
+	for (const auto& [start, end]: g_module_ranges) {
+		if (start == module_addr) {
+			std::erase_if(g_arranged_trap_sites, [start = start, end = end](u64 site) {
+				return site >= start && site < end;
+			});
+		}
+	}
+	std::erase_if(g_module_ranges,
+	              [module_addr](const auto& range) { return range.first == module_addr; });
+}
+
+bool IsUnprotectedInstructionTrap(uint64_t instruction_addr) {
+	// A trap inside a module's own code that the patcher did not arrange is one it never saw.
+	// Trampolines sit after the module and are not part of its range.
+	std::scoped_lock lock {g_trap_sites_mutex};
+	const bool       in_module =
+	    std::ranges::any_of(g_module_ranges, [instruction_addr](const auto& range) {
+		    return instruction_addr >= range.first && instruction_addr < range.second;
+	    });
+	return in_module && !g_arranged_trap_sites.contains(instruction_addr);
 }
 
 #undef ASSERT
