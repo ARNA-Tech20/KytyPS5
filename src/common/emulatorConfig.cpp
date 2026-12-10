@@ -258,6 +258,12 @@ uint32_t GetGeometryInstanceCap() {
 	return g_config->geometry_instance_cap == 0 ? UINT32_MAX : g_config->geometry_instance_cap;
 }
 
+// --mesh-subgroup 32|64 asks the driver for that subgroup size in geometry (mesh) shaders instead
+// of leaving it the driver's choice. 0 keeps the default.
+uint32_t GetMeshSubgroupSize() {
+	return g_config->mesh_subgroup_size;
+}
+
 bool TessellationEnabled() {
 	return g_config->tessellation_enabled;
 }

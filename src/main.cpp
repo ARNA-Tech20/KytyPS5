@@ -99,6 +99,8 @@ static void PrintUsage() {
 	::printf("  --sync-raw-image-buffers             Synchronize raw reads of GPU images.\n");
 	::printf(
 	    "  --flush-draws <num>                  Submit GPU work every <num> draws; 0 is off.\n");
+	::printf(
+	    "  --mesh-subgroup <32|64>              Require this subgroup size in geometry shaders.\n");
 	::printf("  --no-trophy-notifications            Disable trophy unlock toasts and their sound.\n");
 	::printf(
 	    "  --trophy-duration <seconds>          Trophy toast duration, 5-10. Default: 6.\n");
@@ -441,6 +443,14 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--geometry-instance-cap") {
 			if (!ParseUint32(value, options.config.geometry_instance_cap)) {
 				::printf("invalid instance count: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--mesh-subgroup") {
+			if (!ParseUint32(value, options.config.mesh_subgroup_size) ||
+			    (options.config.mesh_subgroup_size != 0u &&
+			     options.config.mesh_subgroup_size != 32u &&
+			     options.config.mesh_subgroup_size != 64u)) {
+				::printf("invalid mesh subgroup size (0, 32 or 64): %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--trophy-duration") {

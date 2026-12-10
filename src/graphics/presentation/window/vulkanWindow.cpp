@@ -542,6 +542,27 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages),
 	     graphics.compute_subgroup_size_control_enabled ? "true" : "false",
 	     graphics.SupportsComputeWave64() ? "true" : "false");
+	{
+		// ArnaSX: guest geometry shaders are recompiled for one subgroup size; only a required
+		// size makes the driver run them with it.
+		const auto wanted   = Config::GetMeshSubgroupSize();
+		const bool can_mesh = supported13.subgroupSizeControl == VK_TRUE &&
+		                      (subgroup_stages & vk::ShaderStageFlagBits::eMeshEXT) &&
+		                      wanted >= subgroup_control.minSubgroupSize &&
+		                      wanted <= subgroup_control.maxSubgroupSize;
+		graphics.mesh_subgroup_size = wanted != 0u && can_mesh ? wanted : 0u;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Vulkan subgroups: default {}, {} to {}, size control for stages 0x{:08x}; geometry "
+		    "shaders {}\n",
+		    graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
+		    static_cast<vk::ShaderStageFlags::MaskType>(subgroup_stages),
+		    graphics.mesh_subgroup_size != 0u
+		        ? fmt::format("require subgroups of {}", graphics.mesh_subgroup_size)
+		        : (wanted != 0u
+		               ? fmt::format("cannot require subgroups of {} here, so the driver chooses",
+		                             wanted)
+		               : std::string("use the driver's choice"))));
+	}
 	graphics.provoking_vertex_last_enabled    = provoking_vertex.provokingVertexLast;
 	graphics.attachment_feedback_loop_enabled = !basic_gpu_features &&
 	                                            feedback_layout.attachmentFeedbackLoopLayout &&
@@ -633,7 +654,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
-	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
+	features13.subgroupSizeControl =
+	    graphics.compute_subgroup_size_control_enabled || graphics.mesh_subgroup_size != 0u;
 	if (fsr) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
 		features12.shaderFloat16               = supported12.shaderFloat16;

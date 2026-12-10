@@ -708,7 +708,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.output_primitive_id = object_primitive_id;
-		mesh.host_subgroup_size = m_graphics.subgroup_size;
+		mesh.host_subgroup_size  = m_graphics.mesh_subgroup_size != 0u
+		                               ? m_graphics.mesh_subgroup_size
+		                               : m_graphics.subgroup_size;
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];

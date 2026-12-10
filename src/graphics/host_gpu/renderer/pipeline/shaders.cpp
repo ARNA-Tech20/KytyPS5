@@ -227,11 +227,17 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo mesh_subgroup_size {};
+	mesh_subgroup_size.requiredSubgroupSize = graphics.mesh_subgroup_size;
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
 			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
 			                                       .module = stage->module,
 			                                       .pName  = "main"};
+			// ArnaSX: the recompiled geometry shader assumes this subgroup size (--mesh-subgroup).
+			if (stage->info.stage == ShaderType::Mesh && graphics.mesh_subgroup_size != 0u) {
+				shader_stages[shader_stage_count - 1].pNext = &mesh_subgroup_size;
+			}
 		}
 	}
 	if (task_module) {

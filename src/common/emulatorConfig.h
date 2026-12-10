@@ -105,6 +105,7 @@ struct ConfigOptions {
 	bool                   basic_gpu_features          = false; // ArnaSX2
 	bool                   basic_geometry_shaders          = false; // ArnaSX
 	uint32_t               geometry_instance_cap           = 0;     // ArnaSX, 0 is off
+	uint32_t               mesh_subgroup_size              = 0; // ArnaSX, 0 is the driver default
 	bool                   tessellation_enabled        = false;
 	bool                   occlusion_queries_enabled   = false;
 	bool                   relaxed_shader_float        = false;
@@ -191,6 +192,7 @@ uint32_t GetFlushDraws();
 bool BasicGpuFeaturesEnabled(); // ArnaSX2
 bool     BasicSkipsGeometryShaders(); // ArnaSX
 uint32_t GetGeometryInstanceCap();    // ArnaSX
+uint32_t GetMeshSubgroupSize();       // ArnaSX
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
 bool RelaxedShaderFloatEnabled();
