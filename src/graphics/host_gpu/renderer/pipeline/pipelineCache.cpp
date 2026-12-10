@@ -665,7 +665,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		// ArnaSX2: --basic-gpu-features also leaves the host mesh stage alone. Guest geometry
 		// shaders run through it, and it is the newest and least exercised part of GPU drivers;
 		// their draws are skipped, like the ones the host cannot run.
-		if (Config::BasicGpuFeaturesEnabled()) {
+		if (Config::BasicSkipsGeometryShaders()) {
 			static std::atomic_bool told = false;
 			if (!told.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(

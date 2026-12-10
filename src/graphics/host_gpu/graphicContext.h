@@ -20,6 +20,9 @@ namespace Libs::Graphics {
 // driver seldom says which draw it could not survive; the newest shaders are the first suspects.
 void        RememberBuiltShader(const char* stage, uint64_t hash, uint64_t id);
 std::string RecentlyBuiltShaders();
+// ArnaSX: the geometry-shader draws sent last, for the report of a lost device.
+void        RememberGeometryDraw(uint64_t hash, uint32_t groups, uint32_t instances, bool indirect);
+std::string RecentGeometryDraws();
 
 struct VulkanImage;
 

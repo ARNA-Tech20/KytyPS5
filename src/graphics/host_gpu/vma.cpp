@@ -94,6 +94,51 @@ void RememberBuiltShader(const char* stage, uint64_t hash, uint64_t id) {
 	    fmt::format("{} 0x{:016x} (module 0x{:016x})", stage, hash, id);
 }
 
+namespace {
+struct GeometryDraw {
+	uint64_t hash      = 0;
+	uint64_t first     = 0;
+	uint64_t count     = 0;
+	uint32_t groups    = 0;
+	uint32_t instances = 0;
+	bool     indirect  = false;
+};
+constexpr size_t kRecentGeometryDraws = 16;
+std::mutex       g_geometry_draws_mutex;
+GeometryDraw     g_geometry_draws[kRecentGeometryDraws];
+size_t           g_geometry_draws_next = 0;
+uint64_t         g_geometry_draws_sent = 0;
+} // namespace
+
+// A run of the same draw takes one slot, so a scene of thousands still shows what came before it.
+void RememberGeometryDraw(uint64_t hash, uint32_t groups, uint32_t instances, bool indirect) {
+	std::scoped_lock lock(g_geometry_draws_mutex);
+	const auto       number = ++g_geometry_draws_sent;
+	if (g_geometry_draws_next != 0) {
+		auto& last = g_geometry_draws[(g_geometry_draws_next - 1) % kRecentGeometryDraws];
+		if (last.hash == hash && last.groups == groups && last.instances == instances &&
+		    last.indirect == indirect) {
+			last.count++;
+			return;
+		}
+	}
+	g_geometry_draws[g_geometry_draws_next++ % kRecentGeometryDraws] = {
+	    hash, number, 1, groups, instances, indirect};
+}
+
+std::string RecentGeometryDraws() {
+	std::scoped_lock lock(g_geometry_draws_mutex);
+	std::string      text;
+	const auto       count = std::min(g_geometry_draws_next, kRecentGeometryDraws);
+	for (size_t back = 1; back <= count; back++) {
+		const auto& draw = g_geometry_draws[(g_geometry_draws_next - back) % kRecentGeometryDraws];
+		text += fmt::format("  0x{:016x}: {} {} x {} instances, {} time(s) from draw {} of {}\n",
+		                    draw.hash, draw.groups, draw.indirect ? "records" : "groups",
+		                    draw.instances, draw.count, draw.first, g_geometry_draws_sent);
+	}
+	return text;
+}
+
 std::string RecentlyBuiltShaders() {
 	std::scoped_lock lock(g_recent_shaders_mutex);
 	std::string      text;
@@ -158,6 +203,11 @@ void GraphicContext::ReportDeviceLost() const {
 	}
 	if (const auto shaders = RecentlyBuiltShaders(); !shaders.empty()) {
 		text += "Shaders built last, newest first (MS is a geometry shader):\n" + shaders;
+	}
+	if (const auto draws = RecentGeometryDraws(); !draws.empty()) {
+		text += "Geometry-shader draws sent last, newest first:\n" + draws;
+	} else {
+		text += "Geometry-shader draws sent: none\n";
 	}
 	Log::WriteToConsoleAndLog(text);
 }

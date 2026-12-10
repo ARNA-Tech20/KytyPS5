@@ -103,6 +103,7 @@ struct ConfigOptions {
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   basic_gpu_features          = false; // ArnaSX2
+	bool                   basic_geometry_shaders          = false; // ArnaSX
 	bool                   tessellation_enabled        = false;
 	bool                   occlusion_queries_enabled   = false;
 	bool                   relaxed_shader_float        = false;
@@ -187,6 +188,7 @@ bool ReadbackStorageImagesEnabled();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool BasicGpuFeaturesEnabled(); // ArnaSX2
+bool     BasicSkipsGeometryShaders(); // ArnaSX
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
 bool RelaxedShaderFloatEnabled();

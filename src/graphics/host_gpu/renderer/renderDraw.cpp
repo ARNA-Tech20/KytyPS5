@@ -1107,6 +1107,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
+	if (mesh_active) {
+		RememberGeometryDraw(state.vertex_info[0].stage.module->info.shader_hash,
+		                     mesh_task ? emit.indirect.count : mesh_groups, draw.instance_count,
+		                     mesh_task);
+	}
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
 	vk::DeviceAddress     mesh_indices = 0;

@@ -245,6 +245,12 @@ bool BasicGpuFeaturesEnabled() {
 	return g_config->basic_gpu_features;
 }
 
+// --geometry-shaders keeps them running under --basic-gpu-features, to tell which of the two a
+// driver fails in.
+bool BasicSkipsGeometryShaders() {
+	return g_config->basic_gpu_features && !g_config->basic_geometry_shaders;
+}
+
 bool TessellationEnabled() {
 	return g_config->tessellation_enabled;
 }
