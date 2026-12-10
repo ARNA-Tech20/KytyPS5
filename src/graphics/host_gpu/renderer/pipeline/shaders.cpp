@@ -414,7 +414,14 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		// ArnaSX: say what the driver answered. A lost device shows up here as often as at a
+		// submit, and "not implemented" told nothing about it.
+		if (result == vk::Result::eErrorDeviceLost) {
+			graphics.ReportDeviceLost();
+		}
+		EXIT("vkCreateGraphicsPipelines failed: %s\n", vk::to_string(result).c_str());
+	}
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -450,7 +457,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	const auto result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorDeviceLost) {
+			graphics.ReportDeviceLost();
+		}
+		EXIT("vkCreateComputePipelines failed: %s (compute shader 0x%016" PRIx64 ")\n",
+		     vk::to_string(result).c_str(), static_cast<uint64_t>(module.info.shader_hash));
+	}
 }
 
 } // namespace Libs::Graphics
