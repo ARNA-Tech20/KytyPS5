@@ -38,6 +38,7 @@
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -197,6 +198,36 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 
 } // namespace
 
+using MeshLimits = vk::PhysicalDeviceMeshShaderPropertiesEXT;
+
+// Whether the module has an OpEntryPoint of that name.
+static bool HasEntryPoint(std::span<const uint32_t> spirv, std::string_view name) {
+	constexpr uint32_t OpEntryPoint = 15; // spv::OpEntryPoint
+	for (size_t offset = 5; offset < spirv.size();) {
+		const auto count = spirv[offset] >> 16u;
+		if (count == 0 || offset + count > spirv.size()) {
+			break;
+		}
+		if ((spirv[offset] & 0xffffu) == OpEntryPoint && count > 3u) {
+			const auto* text   = reinterpret_cast<const char*>(spirv.data() + offset + 3u);
+			const auto* end    = text + (count - 3u) * sizeof(uint32_t);
+			const auto  length = static_cast<size_t>(std::find(text, end, '\0') - text);
+			if (std::string_view(text, length) == name) {
+				return true;
+			}
+		}
+		offset += count;
+	}
+	return false;
+}
+
+static uint32_t TaskLimit(const GraphicContext& graphics, uint32_t MeshLimits::*limit) {
+	if (!graphics.mesh_shader_enabled || !Config::GeometryTaskSplitEnabled()) {
+		return 0;
+	}
+	return graphics.mesh_shader_properties.*limit;
+}
+
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
 	// signed-zero results; GLSL.std.450 alone does not order -0 below +0.
@@ -207,7 +238,19 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .r8_srgb_views          = graphics.r8_srgb_views,
 	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
-	        .ray_query              = graphics.ray_query_enabled};
+	        .ray_query              = graphics.ray_query_enabled,
+	        .task_payload_bytes     = TaskLimit(graphics, &MeshLimits::maxTaskPayloadSize),
+	        .task_shared_bytes      = TaskLimit(graphics, &MeshLimits::maxTaskSharedMemorySize),
+	        .task_payload_and_shared_bytes =
+	            TaskLimit(graphics, &MeshLimits::maxTaskPayloadAndSharedMemorySize),
+	        // The workgroup is one row of invocations.
+	        .task_invocations =
+	            std::min(TaskLimit(graphics, &MeshLimits::maxTaskWorkGroupInvocations),
+	                     graphics.mesh_shader_properties.maxTaskWorkGroupSize[0]),
+	        .mesh_payload_and_shared_bytes =
+	            TaskLimit(graphics, &MeshLimits::maxMeshPayloadAndSharedMemorySize),
+	        .mesh_payload_and_output_bytes =
+	            TaskLimit(graphics, &MeshLimits::maxMeshPayloadAndOutputMemorySize)};
 }
 
 std::filesystem::path ShaderStorePath() {
@@ -228,6 +271,9 @@ std::filesystem::path ShaderStorePath() {
 	}
 	if (Config::BasicGpuFeaturesEnabled()) {
 		name += "-basic";
+	}
+	if (Config::GeometryTaskSplitEnabled()) {
+		name += "-gtask";
 	}
 	return std::filesystem::path("_PipelineCache") / (name + ".shaders");
 }
@@ -321,7 +367,17 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
 		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
 	} else if (key.stage == ShaderType::Mesh) {
-		module.mesh_task = options.input_info.vertex->indirect_draw;
+		module.mesh_task =
+		    HasEntryPoint(result.spirv, "main_task")
+		        ? MeshTask::Guest
+		        : (options.input_info.vertex->indirect_draw ? MeshTask::Indirect : MeshTask::None);
+		if (options.input_info.vertex->mesh.task_split) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Geometry shader 0x{:016x}: {}\n", key.hash,
+			    module.mesh_task == MeshTask::Guest
+			        ? "guest code runs in the task stage"
+			        : "stays in the mesh stage; the host has no room for its task payload"));
+		}
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
@@ -711,6 +767,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		mesh.host_subgroup_size  = m_graphics.mesh_subgroup_size != 0u
 		                               ? m_graphics.mesh_subgroup_size
 		                               : m_graphics.subgroup_size;
+		// ArnaSX: the emitter keeps the guest code in the mesh stage where the payload does not
+		// fit (SpirvProfile); indirect records are then read by the CPU (ResolveDrawEmit).
+		mesh.task_split         = Config::GeometryTaskSplitEnabled();
 		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
@@ -750,9 +809,10 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		// A task shader launches each record's groups and passes its draw parameters in a
 		// payload beside the LDS, the allocation pair and the Layer array; without room for
 		// it, the CPU reads the records.
-		if (state.indirect_draw &&
+		if (state.indirect_draw && !mesh.task_split &&
 		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
-		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
+		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) *
+		            sizeof(uint32_t) <=
 		        limits.maxMeshPayloadAndSharedMemorySize) {
 			vertex_info[0].indirect_offsets = state.indirect_offsets;
 			vertex_info[0].indirect_draw    = true;

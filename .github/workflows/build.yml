@@ -407,7 +407,15 @@ jobs:
               audio_out2_port_tests ngs2_sampler_tests pad_haptics_tests controller_settings_tests host_input_tests ime_dialog_tests lru_cache_tests virtual_memory_allocation_tests \
               resource_tracking_tests scalar_provenance_tests \
               resource_materialization_tests shader_vertex_metadata_tests archive_file_tests avplayer_file_tests \
+              shader_cfg_tests \
             --parallel
+
+      - name: Geometry shader tests
+        shell: bash
+        run: |
+          # ArnaSX: recompiles geometry shaders whole and split (--geometry-task) and validates the
+          # SPIR-V; no GPU needed.
+          "$(find _Build/linux -type f -name shader_cfg_tests -perm -u+x | head -n 1)" mesh
 
       - name: Test
         shell: bash

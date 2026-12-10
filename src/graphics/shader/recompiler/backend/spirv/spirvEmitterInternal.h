@@ -150,6 +150,16 @@ struct EmitterState {
 	uint32_t                   mesh_primitives                       = 0;
 	uint32_t                   mesh_cull                             = 0;
 	uint32_t                   mesh_payload                          = 0;
+	// ArnaSX: guest code in the task stage (main_task); the mesh stage replays its exports
+	// from the payload. All zero when the guest code runs in the mesh stage.
+	uint32_t                   mesh_task_func             = 0;
+	uint32_t                   mesh_split_payload         = 0;
+	uint32_t                   mesh_split_dwords          = 0;
+	uint32_t                   mesh_split_vertex_lanes    = 0;
+	uint32_t                   mesh_split_primitive_lanes = 0;
+	uint32_t                   mesh_split_layer_base      = 0;
+	std::array<uint32_t, 2>    mesh_split_primitive_base {};
+	std::vector<uint32_t>      mesh_split_output_base;
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;
@@ -373,6 +383,7 @@ void     DefineTessellationExecutionModes(EmitterState& state);
 void     DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
                            uint32_t cull_distance_count);
 void     EmitMeshEntryPoint(EmitterState& state);
+void     EmitMeshTaskEntryPoint(EmitterState& state); // ArnaSX
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index = 0);
 uint32_t MeshPrimitivePointer(EmitterState& state, uint32_t component);
 

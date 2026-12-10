@@ -113,6 +113,13 @@ struct alignas(4) GraphicsPipelineKey {
 // Keys are compared and hashed as bytes.
 static_assert(std::has_unique_object_representations_v<GraphicsPipelineKey>);
 
+// How a geometry (mesh) stage is launched.
+enum class MeshTask : uint8_t {
+	None,     // The draw launches the mesh workgroups.
+	Indirect, // A task shader reads the indirect records and launches them.
+	Guest,    // ArnaSX: the module's main_task runs the guest code and launches them.
+};
+
 // A compiled stage with what pipeline creation needs from it besides the key.
 struct ShaderModule {
 	uint64_t                                     id     = 0;
@@ -122,8 +129,7 @@ struct ShaderModule {
 	std::vector<uint32_t>                        function_code;
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
-	// Indirect mesh draw: a task shader reads the records and launches the groups.
-	bool                                         mesh_task = false;
+	MeshTask                                     mesh_task = MeshTask::None;
 };
 
 // A draw's depth target and its first color_count color targets.

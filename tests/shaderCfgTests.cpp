@@ -34,6 +34,9 @@
 #include "SrtWalkerTestMemory.h"
 
 #include <algorithm>
+#include <ranges>
+#include <string_view>
+#include <map>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -7841,6 +7844,178 @@ void TestMeshExportStorage() {
   }
 }
 
+// ArnaSX: --geometry-task. With room for the payload, main_task runs the guest code and
+// launches main, which only replays the exports; without room the module stays whole.
+struct SpirvEntryPoints {
+  struct Entry {
+    uint32_t model = 0, function = 0;
+    std::vector<uint32_t> interface;
+  };
+  std::vector<Entry> entries;
+  std::vector<uint32_t> storage;                       // id -> storage class + 1
+  std::map<uint32_t, std::vector<uint32_t>> calls;     // function -> callees
+  std::map<uint32_t, std::vector<uint32_t>> modes;     // function -> execution modes
+  uint32_t emit_mesh_tasks = 0;
+};
+
+SpirvEntryPoints ParseSpirvEntryPoints(const std::vector<uint32_t> &binary) {
+  SpirvEntryPoints result;
+  result.storage.resize(binary[3]);
+  uint32_t function = 0;
+  for (size_t i = 5; i < binary.size(); i += binary[i] >> 16u) {
+    const auto count = binary[i] >> 16u;
+    Check(count != 0, "SPIR-V instruction without words");
+    switch (binary[i] & 0xffffu) {
+    case 15u: { // OpEntryPoint
+      SpirvEntryPoints::Entry entry{binary[i + 1], binary[i + 2], {}};
+      size_t word = i + 3;
+      while (word < i + count) {
+        const auto value = binary[word++];
+        if ((value & 0xff000000u) == 0 || (value & 0x00ff0000u) == 0 ||
+            (value & 0x0000ff00u) == 0 || (value & 0x000000ffu) == 0) {
+          break; // The name's last word holds its terminator.
+        }
+      }
+      entry.interface.assign(binary.begin() + static_cast<ptrdiff_t>(word),
+                             binary.begin() + static_cast<ptrdiff_t>(i + count));
+      result.entries.push_back(std::move(entry));
+      break;
+    }
+    case 16u: // OpExecutionMode
+      result.modes[binary[i + 1]].push_back(binary[i + 2]);
+      break;
+    case 59u: // OpVariable
+      result.storage[binary[i + 2]] = binary[i + 3] + 1u;
+      break;
+    case 54u: // OpFunction
+      function = binary[i + 2];
+      break;
+    case 57u: // OpFunctionCall
+      result.calls[function].push_back(binary[i + 3]);
+      break;
+    case 5294u: // OpEmitMeshTasksEXT
+      result.emit_mesh_tasks++;
+      break;
+    }
+  }
+  return result;
+}
+
+void TestMeshTaskSplit() {
+  using ShaderRecompiler::IR::PushData;
+  // TestMeshExportStorage's shader: vertex, Layer, distance and primitive exports, LDS and a store.
+  const uint32_t code[] = {
+      EncodeSMovB32(12, 255), 0x1003u,
+      EncodeSMovB32(124, 12), EncodeSopp(0x10, 9), // GS allocation
+      EncodeVop1(0x01, 0, 128),
+      EncodeVop1(0x01, 9, 13), // retain user s13
+      EncodeMubuf0(0x1c), EncodeMubuf1(9, 2, 5), // store using s[8:11] and vertex ID
+      EncodeDs0(0x0d), EncodeDs1(0, 0, 0), // retain guest LDS
+      EncodeExp0(0x0c, 0xf, false), EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x20, 0xf, false), EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x21, 0xf, false), EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x22, 0xf, false), EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x0d, 0x4, false), EncodeExp1(0, 0, 0, 0), // Layer
+      EncodeExp0(0x0e, 0x9, false), EncodeExp1(0, 0, 0, 0), // Clip distances 0, 3
+      EncodeExp0(0x0f, 0x6, false), EncodeExp1(0, 0, 0, 0), // Cull distances 1, 2
+      EncodeExp0(0x14, 0x1), EncodeExp1(0, 0, 0, 0), // primitive
+      EncodeSopp(0x01),
+  };
+  ShaderVertexInputInfo input{};
+  input.pa_cl_vs_out_cntl = (1u << 21u) | (1u << 18u) | 0x00c0f00fu;
+  auto &mesh = input.mesh;
+  // A 256-thread group with 256 vertices and 128 primitives, like the guest geometry shaders
+  // that lost the device on one driver.
+  mesh.threads_num[0] = 256;
+  mesh.threads_num[1] = mesh.threads_num[2] = 1;
+  mesh.lds_size_dwords = 1024;
+  mesh.primitives_per_group = 128;
+  mesh.vertices_per_group = 256;
+  mesh.max_vertices = 256;
+  mesh.max_primitives = 128;
+  mesh.task_split = true;
+  std::array<uint32_t, 14> user_data{};
+  user_data[8] = 0x10000008u;
+  user_data[9] = 4u << 16u;
+  user_data[10] = 64u;
+  user_data[11] = 0x00027000u;
+  user_data[13] = 0x3f800000u;
+  ShaderRecompiler::Spirv::Profile room{};
+  // 20 vertex components x 256 lanes, primitives, Layer: about 22 KiB.
+  room.task_payload_bytes = 32768;
+  room.task_shared_bytes = 32768;
+  room.task_payload_and_shared_bytes = 65536;
+  room.task_invocations = 1024;
+  room.mesh_payload_and_shared_bytes = 65536;
+  room.mesh_payload_and_output_bytes = 65536;
+  ShaderRecompiler::Spirv::Profile no_room = room;
+  no_room.task_payload_bytes = 16384;
+  ShaderRecompiler::CompileOptions options{};
+  options.stage = ShaderType::Mesh;
+  options.input_info.vertex = &input;
+  options.user_data = user_data;
+  for (const uint32_t subgroup_size : {64u, 32u}) {
+    for (const bool fits : {true, false}) {
+      for (const bool object_id : {false, true}) {
+        mesh.host_subgroup_size = subgroup_size;
+        mesh.output_primitive_id = object_id;
+        options.profile = fits ? &room : &no_room;
+        const auto result =
+            RecompileForTest(code, options, {.begin = PushData::MeshDrawDwordCount});
+        CheckSpirvBinaryValidates(result.spirv);
+        const auto parsed = ParseSpirvEntryPoints(result.spirv);
+        const auto mesh_entry = std::ranges::find_if(parsed.entries, [](const auto &entry) {
+          return entry.model == 5365u; // MeshEXT
+        });
+        const auto task_entry = std::ranges::find_if(parsed.entries, [](const auto &entry) {
+          return entry.model == 5364u; // TaskEXT
+        });
+        Check(mesh_entry != parsed.entries.end(), "split geometry shader lost its mesh entry");
+        if (!fits) {
+          Check(task_entry == parsed.entries.end() && parsed.emit_mesh_tasks == 0 &&
+                    parsed.calls.contains(mesh_entry->function),
+                "a geometry shader without room for its payload must stay in the mesh stage");
+          continue;
+        }
+        Check(task_entry != parsed.entries.end() && parsed.entries.size() == 2 &&
+                  parsed.emit_mesh_tasks == 1,
+              "split geometry shader has no task entry that launches its mesh workgroup");
+        // main replays the payload: it calls nothing. main_task calls the guest function.
+        Check(!parsed.calls.contains(mesh_entry->function) &&
+                  parsed.calls.contains(task_entry->function) &&
+                  parsed.calls.at(task_entry->function).size() == 1,
+              "the guest code must run in main_task only");
+        for (const auto id : task_entry->interface) {
+          Check(parsed.storage[id] != 3u + 1u, "main_task lists a mesh output in its interface");
+        }
+        bool payload_in_both = false;
+        for (const auto id : task_entry->interface) {
+          payload_in_both |= parsed.storage[id] == 5402u + 1u &&
+                             std::ranges::find(mesh_entry->interface, id) != mesh_entry->interface.end();
+        }
+        Check(payload_in_both, "main and main_task must share one task payload");
+        const auto &task_modes = parsed.modes.at(task_entry->function);
+        Check(std::ranges::find(task_modes, 17u) != task_modes.end() && // LocalSize
+                  std::ranges::find(task_modes, 26u) == task_modes.end() && // OutputVertices
+                  std::ranges::find(task_modes, 5270u) == task_modes.end(), // OutputPrimitivesEXT
+              "main_task must keep the workgroup size and drop the mesh outputs");
+        const auto source = DisassembleSpirvBinary(result.spirv);
+        Check(source.find("OpSetMeshOutputsEXT") != std::string::npos,
+              "main lost its output allocation");
+      }
+    }
+  }
+  // An indirect draw's task shader owns the payload, so its geometry shader is never split.
+  input.indirect_draw = true;
+  mesh.host_subgroup_size = 64;
+  mesh.output_primitive_id = false;
+  options.profile = &room;
+  const auto indirect = RecompileForTest(code, options, {.begin = PushData::MeshDrawDwordCount});
+  CheckSpirvBinaryValidates(indirect.spirv);
+  Check(ParseSpirvEntryPoints(indirect.spirv).entries.size() == 1,
+        "an indirect geometry shader must not be split");
+}
+
 void TestMergedShaderUserDataSnapshot() {
   using namespace ShaderRecompiler;
   const uint32_t front[] = {
@@ -13666,10 +13841,17 @@ void TestNewShaderRecompilerSpirvSizeBaselines() {
 } // namespace
 } // namespace Libs::Graphics
 
-int main() {
+int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   EnsureConfigInitialized();
+  // ArnaSX: "mesh" runs only the geometry shader tests (CI runs those on every push).
+  if (argc > 1 && std::string_view(argv[1]) == "mesh") {
+    TestMeshExportStorage();
+    TestMeshTaskSplit();
+    std::printf("shader_cfg mesh tests passed\n");
+    return 0;
+  }
   TestVop3FloatConversionDecode();
   TestRayTracingInstructions();
   TestShaderBufferResourceSize();
@@ -13807,6 +13989,7 @@ int main() {
   TestMemoryFedScalarLeafCall();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
+  TestMeshTaskSplit();
   TestMergedShaderUserDataSnapshot();
   TestMeshInputAssembly();
   TestEmbeddedFetchPreservesSharedScalarLoad();

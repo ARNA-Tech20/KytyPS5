@@ -64,9 +64,9 @@ static vk::BlendOp GetBlendOp(uint32_t op) {
 	return vk::BlendOp::eAdd;
 }
 
-static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
+static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>&    descriptor_bindings,
                               const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                              vk::ShaderStageFlagBits              stage) {
+                              vk::ShaderStageFlags                            stage) {
 	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 		const auto index = std::countr_zero(mask);
 		const auto kind = static_cast<ShaderRecompiler::IR::DescriptorBindingKind>(index);
@@ -214,8 +214,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
-	const auto       task_module =
-	    vertex.mesh_task ? CompileSPV(GPU_MESH_INDIRECT_SPV, graphics.device) : vk::ShaderModule {};
+	// ArnaSX: a split geometry shader's own module has the task entry point (main_task).
+	const bool guest_task  = vertex.mesh_task == MeshTask::Guest;
+	const auto task_module = vertex.mesh_task == MeshTask::Indirect
+	                             ? CompileSPV(GPU_MESH_INDIRECT_SPV, graphics.device)
+	                         : guest_task ? vertex.module
+	                                      : vk::ShaderModule {};
 
 	if (rect_list) {
 		std::span<const RectListParameter> parameters;
@@ -243,7 +247,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (task_module) {
 		shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eTaskEXT,
 		                                       .module = task_module,
-		                                       .pName  = "main"};
+		                                       .pName  = guest_task ? "main_task" : "main"};
 	}
 	if (rect_list) {
 		shader_stages[shader_stage_count++] = {.stage =
@@ -355,7 +359,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
-			const auto native_stage = NativeShaderStage(stage->info.stage);
+			vk::ShaderStageFlags native_stage = NativeShaderStage(stage->info.stage);
+			if (stage == &vertex && guest_task) {
+				native_stage |= vk::ShaderStageFlagBits::eTaskEXT; // The guest code's resources.
+			}
 			AddLayoutBindings(descriptor_bindings, stage->info, native_stage);
 			pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
 			pipeline.push_stages |= native_stage;
@@ -431,7 +438,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
-	graphics.device.destroyShaderModule(task_module, nullptr);
+	if (!guest_task) {
+		graphics.device.destroyShaderModule(task_module, nullptr); // The module owns the guest one.
+	}
 }
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,

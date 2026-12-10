@@ -248,7 +248,9 @@ bool BasicGpuFeaturesEnabled() {
 // --geometry-shaders keeps them running under --basic-gpu-features, to tell which of the two a
 // driver fails in.
 bool BasicSkipsGeometryShaders() {
-	return g_config->basic_gpu_features && !g_config->basic_geometry_shaders;
+	// --geometry-task is the way to run them on the drivers Basic mode is for.
+	return g_config->basic_gpu_features && !g_config->basic_geometry_shaders &&
+	       !g_config->geometry_task_split;
 }
 
 // --geometry-instance-cap draws at most that many instances of each indirect geometry-shader
@@ -262,6 +264,12 @@ uint32_t GetGeometryInstanceCap() {
 // of leaving it the driver's choice. 0 keeps the default.
 uint32_t GetMeshSubgroupSize() {
 	return g_config->mesh_subgroup_size;
+}
+
+// --geometry-task runs guest geometry shader code in the task stage and leaves the mesh stage
+// only the output stores (ShaderMeshInputInfo::task_split).
+bool GeometryTaskSplitEnabled() {
+	return g_config->geometry_task_split;
 }
 
 bool TessellationEnabled() {

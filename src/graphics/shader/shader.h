@@ -93,6 +93,9 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	bool     fast_launch           = false;
 	bool     input_primitive_id    = false;
 	bool     output_primitive_id   = false;
+	// ArnaSX: run the guest code in the task stage and only store its exports in the mesh stage
+	// (--geometry-task), where the host has room for the payload.
+	bool task_split = false;
 
 	[[nodiscard]] constexpr uint32_t InputPrimitiveSize() const {
 		switch (static_cast<Prospero::PrimitiveType>(input_primitive)) {

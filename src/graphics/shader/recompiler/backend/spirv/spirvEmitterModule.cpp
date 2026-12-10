@@ -735,6 +735,9 @@ void DefineModule(EmitterState& state) {
 	state.main_func = state.builder.AllocateId();
 	if (state.program.stage == ShaderType::Mesh) {
 		state.mesh_guest_func = state.builder.AllocateId();
+		if (state.mesh_split_payload != 0) {
+			state.mesh_task_func = state.builder.AllocateId(); // ArnaSX: main_task
+		}
 		state.builder.RequireCapability(spv::CapabilityMeshShadingEXT); // MeshShadingEXT
 		state.builder.RequireExtension("SPV_EXT_mesh_shader");
 		constexpr spv::ExecutionMode output_modes[] = {spv::ExecutionModeOutputPoints,

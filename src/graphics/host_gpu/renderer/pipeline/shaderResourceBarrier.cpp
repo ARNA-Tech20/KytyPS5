@@ -29,7 +29,10 @@ vk::PipelineStageFlags ShaderPipelineStages(vk::ShaderStageFlags stages) {
 		result |= vk::PipelineStageFlagBits::eVertexShader;
 	}
 	if (stages & vk::ShaderStageFlagBits::eMeshEXT) {
-		result |= vk::PipelineStageFlagBits::eMeshShaderEXT;
+		// ArnaSX: a geometry shader's guest code can run in the task stage (--geometry-task).
+		// Mesh shaders need task shader support here (mesh_shader_enabled).
+		result |=
+		    vk::PipelineStageFlagBits::eMeshShaderEXT | vk::PipelineStageFlagBits::eTaskShaderEXT;
 	}
 	if (stages & vk::ShaderStageFlagBits::eTessellationControl) {
 		result |= vk::PipelineStageFlagBits::eTessellationControlShader;

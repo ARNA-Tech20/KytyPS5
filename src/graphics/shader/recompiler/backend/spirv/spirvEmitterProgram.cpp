@@ -753,6 +753,9 @@ void EmitProgram(EmitterState& state) {
 	state.current_block = nullptr;
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
+		if (state.mesh_task_func != 0) {
+			EmitMeshTaskEntryPoint(state);
+		}
 	}
 }
 

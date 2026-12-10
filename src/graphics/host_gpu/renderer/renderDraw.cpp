@@ -1050,7 +1050,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto  vertex_stages = state.VertexStages();
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
-	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
+	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task == MeshTask::Indirect;
+	// ArnaSX: the module's main_task runs the guest code and launches one mesh workgroup per
+	// group (--geometry-task); the draw launches the task workgroups instead.
+	const bool  guest_task    = state.vertex_info[0].stage.module->mesh_task == MeshTask::Guest;
 	const auto& mesh          = state.vertex_info[0].mesh;
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups   = 0;
@@ -1076,10 +1079,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			return;
 		}
 		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
-		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
-		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
-		        limits.maxMeshWorkGroupTotalCount) {
+		const auto& counts =
+		    guest_task ? limits.maxTaskWorkGroupCount : limits.maxMeshWorkGroupCount;
+		const auto total =
+		    guest_task ? limits.maxTaskWorkGroupTotalCount : limits.maxMeshWorkGroupTotalCount;
+		if (mesh_groups > counts[0] || draw.instance_count > counts[1] ||
+		    static_cast<uint64_t>(mesh_groups) * draw.instance_count > total) {
 			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
 			     draw.instance_count);
 		}

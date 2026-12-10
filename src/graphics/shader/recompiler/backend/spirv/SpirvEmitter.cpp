@@ -48,6 +48,18 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	EmitProgram(state);
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
+	if (state.mesh_task_func != 0) {
+		// ArnaSX: the split geometry shader's guest code. It shares the module's execution modes
+		// except the mesh outputs, and none of the mesh outputs is in its interface.
+		constexpr spv::ExecutionMode mesh_only[] = {
+		    spv::ExecutionModeOutputVertices, spv::ExecutionModeOutputPrimitivesEXT,
+		    spv::ExecutionModeOutputPoints, spv::ExecutionModeOutputLinesEXT,
+		    spv::ExecutionModeOutputTrianglesEXT};
+		state.builder.CopyExecutionModes(state.main_func, state.mesh_task_func, mesh_only);
+		state.builder.AddEntryPoint(spv::ExecutionModelTaskEXT, state.mesh_task_func, "main_task",
+		                            state.interface_variables, spv::StorageClassOutput);
+		state.builder.AddName(state.mesh_task_func, "main_task");
+	}
 
 	return state.builder.Build();
 }

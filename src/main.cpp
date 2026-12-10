@@ -81,6 +81,10 @@ static void PrintUsage() {
 	::printf("  --basic-gpu-features                 Leave optional GPU features off (depth feedback,\n"
 	         "                                       conditional rendering, maintenance8, ray query)\n"
 	         "                                       and use the fallbacks. For driver crashes.\n");
+	::printf(
+	    "  --geometry-task                      Run geometry shader code in the task stage; the\n"
+	    "                                       mesh stage only stores its output. For drivers\n"
+	    "                                       that lose the device on geometry shaders.\n");
 	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
 	::printf("  --native-rt                          Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
@@ -222,6 +226,7 @@ static constexpr Flag FLAGS[] = {
     {"--occlusion-queries", &ConfigOptions::occlusion_queries_enabled},
     {"--basic-gpu-features", &ConfigOptions::basic_gpu_features},
     {"--geometry-shaders", &ConfigOptions::basic_geometry_shaders},
+    {"--geometry-task", &ConfigOptions::geometry_task_split},
     {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},

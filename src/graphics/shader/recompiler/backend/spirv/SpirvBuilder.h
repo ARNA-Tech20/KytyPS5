@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
@@ -61,8 +62,13 @@ public:
 	void DefineGlobalVariable(uint32_t id, uint32_t pointer_type, spv::StorageClass storage_class);
 
 	void AddMemoryModel(spv::AddressingModel addressing_model, spv::MemoryModel memory_model);
+	// Variables of storage class `excluded` are left out of the interface, listed or not.
 	void AddEntryPoint(spv::ExecutionModel execution_model, uint32_t entry_point, const char* name,
-	                   const std::vector<uint32_t>& interfaces);
+	                   const std::vector<uint32_t>&     interfaces,
+	                   std::optional<spv::StorageClass> excluded = std::nullopt);
+	// Gives entry point `to` the execution modes of `from`, except those in `skipped`.
+	void CopyExecutionModes(uint32_t from, uint32_t to,
+	                        std::span<const spv::ExecutionMode> skipped);
 	template <typename... Args>
 	void AddExecutionMode(uint32_t entry_point, spv::ExecutionMode mode, const Args&... operands) {
 		AppendInstruction(m_execution_modes, spv::OpExecutionMode, entry_point, mode, operands...);

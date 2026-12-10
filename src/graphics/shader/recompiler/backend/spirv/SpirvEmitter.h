@@ -24,6 +24,14 @@ struct Profile {
 	bool relaxed_float = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
+	// ArnaSX: host limits for a geometry shader whose guest code runs in the task stage
+	// (ShaderMeshInputInfo::task_split). With task_payload_bytes 0 it stays in the mesh stage.
+	uint32_t task_payload_bytes            = 0;
+	uint32_t task_shared_bytes             = 0;
+	uint32_t task_payload_and_shared_bytes = 0;
+	uint32_t task_invocations              = 0;
+	uint32_t mesh_payload_and_shared_bytes = 0;
+	uint32_t mesh_payload_and_output_bytes = 0;
 };
 
 inline constexpr Profile DefaultProfile {};

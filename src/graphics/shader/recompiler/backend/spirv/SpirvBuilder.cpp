@@ -126,17 +126,37 @@ void Builder::AddMemoryModel(spv::AddressingModel addressing_model, spv::MemoryM
 }
 
 void Builder::AddEntryPoint(spv::ExecutionModel execution_model, uint32_t entry_point,
-                            const char* name, const std::vector<uint32_t>& interfaces) {
+                            const char* name, const std::vector<uint32_t>& interfaces,
+                            std::optional<spv::StorageClass> excluded) {
+	std::vector<uint32_t> skipped;
+	if (excluded) {
+		for (size_t offset = 0; offset < m_declarations.size();) {
+			const auto count = m_declarations[offset] >> spv::WordCountShift;
+			if ((m_declarations[offset] & spv::OpCodeMask) == spv::OpVariable &&
+			    m_declarations[offset + 3u] == static_cast<uint32_t>(*excluded)) {
+				skipped.push_back(m_declarations[offset + 2u]);
+			}
+			offset += count;
+		}
+	}
+	const auto kept = [&](uint32_t id) {
+		return std::find(skipped.begin(), skipped.end(), id) == skipped.end();
+	};
 	std::vector<uint32_t> operands;
 	AppendOperands(operands, execution_model, entry_point);
 	AppendString(operands, name);
-	operands.insert(operands.end(), interfaces.begin(), interfaces.end());
+	for (const auto id: interfaces) {
+		if (kept(id)) {
+			operands.push_back(id);
+		}
+	}
 	if (m_version >= 0x00010400u) {
 		for (size_t offset = 0; offset < m_declarations.size();) {
 			const auto count = m_declarations[offset] >> spv::WordCountShift;
 			if ((m_declarations[offset] & spv::OpCodeMask) == spv::OpVariable) {
 				const auto id = m_declarations[offset + 2u];
-				if (std::find(interfaces.begin(), interfaces.end(), id) == interfaces.end()) {
+				if (std::find(interfaces.begin(), interfaces.end(), id) == interfaces.end() &&
+				    kept(id)) {
 					operands.push_back(id);
 				}
 			}
@@ -144,6 +164,28 @@ void Builder::AddEntryPoint(spv::ExecutionModel execution_model, uint32_t entry_
 		}
 	}
 	AppendInstruction(m_entry_points, spv::OpEntryPoint, operands);
+}
+
+void Builder::CopyExecutionModes(uint32_t from, uint32_t to,
+                                 std::span<const spv::ExecutionMode> skipped) {
+	std::vector<uint32_t> copies;
+	for (size_t offset = 0; offset < m_execution_modes.size();) {
+		const auto word  = m_execution_modes[offset];
+		const auto count = word >> spv::WordCountShift;
+		const auto op    = word & spv::OpCodeMask;
+		if ((op == spv::OpExecutionMode || op == spv::OpExecutionModeId) &&
+		    m_execution_modes[offset + 1u] == from &&
+		    std::find(skipped.begin(), skipped.end(),
+		              static_cast<spv::ExecutionMode>(m_execution_modes[offset + 2u])) ==
+		        skipped.end()) {
+			const auto first = copies.size();
+			copies.insert(copies.end(), m_execution_modes.begin() + static_cast<ptrdiff_t>(offset),
+			              m_execution_modes.begin() + static_cast<ptrdiff_t>(offset + count));
+			copies[first + 1u] = to;
+		}
+		offset += count;
+	}
+	m_execution_modes.insert(m_execution_modes.end(), copies.begin(), copies.end());
 }
 
 uint32_t Builder::AddString(const char* text) {
