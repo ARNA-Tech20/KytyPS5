@@ -102,6 +102,8 @@ struct GeometryDraw {
 	uint32_t groups    = 0;
 	uint32_t instances = 0;
 	bool     indirect  = false;
+	uint32_t record_count = 0;
+	bool     gpu_written  = false;
 };
 constexpr size_t kRecentGeometryDraws = 16;
 std::mutex       g_geometry_draws_mutex;
@@ -111,19 +113,28 @@ uint64_t         g_geometry_draws_sent = 0;
 } // namespace
 
 // A run of the same draw takes one slot, so a scene of thousands still shows what came before it.
-void RememberGeometryDraw(uint64_t hash, uint32_t groups, uint32_t instances, bool indirect) {
+void RememberGeometryDraw(uint64_t hash, uint32_t groups, uint32_t instances, bool indirect,
+                          uint32_t record_count, bool gpu_written) {
 	std::scoped_lock lock(g_geometry_draws_mutex);
 	const auto       number = ++g_geometry_draws_sent;
 	if (g_geometry_draws_next != 0) {
 		auto& last = g_geometry_draws[(g_geometry_draws_next - 1) % kRecentGeometryDraws];
 		if (last.hash == hash && last.groups == groups && last.instances == instances &&
-		    last.indirect == indirect) {
+		    last.indirect == indirect && last.record_count == record_count &&
+		    last.gpu_written == gpu_written) {
 			last.count++;
 			return;
 		}
 	}
-	g_geometry_draws[g_geometry_draws_next++ % kRecentGeometryDraws] = {
-	    hash, number, 1, groups, instances, indirect};
+	auto& slot        = g_geometry_draws[g_geometry_draws_next++ % kRecentGeometryDraws];
+	slot.hash         = hash;
+	slot.first        = number;
+	slot.count        = 1;
+	slot.groups       = groups;
+	slot.instances    = instances;
+	slot.indirect     = indirect;
+	slot.record_count = record_count;
+	slot.gpu_written  = gpu_written;
 }
 
 std::string RecentGeometryDraws() {
@@ -132,9 +143,18 @@ std::string RecentGeometryDraws() {
 	const auto       count = std::min(g_geometry_draws_next, kRecentGeometryDraws);
 	for (size_t back = 1; back <= count; back++) {
 		const auto& draw = g_geometry_draws[(g_geometry_draws_next - back) % kRecentGeometryDraws];
-		text += fmt::format("  0x{:016x}: {} {} x {} instances, {} time(s) from draw {} of {}\n",
-		                    draw.hash, draw.groups, draw.indirect ? "records" : "groups",
-		                    draw.instances, draw.count, draw.first, g_geometry_draws_sent);
+		if (draw.indirect) {
+			text += fmt::format(
+			    "  0x{:016x}: {} record(s), {}; guest memory holds {} indices x {} "
+			    "instances; {} time(s) from draw {} of {}\n",
+			    draw.hash, draw.groups,
+			    draw.gpu_written ? "written by the game's GPU work" : "not written by GPU work",
+			    draw.record_count, draw.instances, draw.count, draw.first, g_geometry_draws_sent);
+		} else {
+			text += fmt::format(
+			    "  0x{:016x}: {} groups x {} instances; {} time(s) from draw {} of {}\n", draw.hash,
+			    draw.groups, draw.instances, draw.count, draw.first, g_geometry_draws_sent);
+		}
 	}
 	return text;
 }

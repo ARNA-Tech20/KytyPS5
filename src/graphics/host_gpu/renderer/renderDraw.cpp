@@ -612,6 +612,7 @@ struct MeshTaskParams {
 	uint32_t          max_groups     = 0;
 	uint32_t          max_instances  = 0;
 	uint32_t          max_total      = 0;
+	uint32_t          instance_cap   = UINT32_MAX;
 };
 
 struct PreparedIndexBuffer {
@@ -1108,9 +1109,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
 	if (mesh_active) {
+		// An indirect record is usually written by the game's own GPU work, so the copy in guest
+		// memory can be older than what the host draws from; both facts go in the report.
+		uint32_t record[2] {};
+		bool     gpu_written = false;
+		if (mesh_task && emit.indirect.address != 0) {
+			(void)Libs::LibKernel::Memory::TryReadBufferBacking(emit.indirect.address, record,
+			                                                    sizeof(record));
+			gpu_written = m_context.GetBufferCache().IsRegionGpuModified(emit.indirect.address,
+			                                                             sizeof(record));
+		}
 		RememberGeometryDraw(state.vertex_info[0].stage.module->info.shader_hash,
-		                     mesh_task ? emit.indirect.count : mesh_groups, draw.instance_count,
-		                     mesh_task);
+		                     mesh_task ? emit.indirect.count : mesh_groups,
+		                     mesh_task ? record[1] : draw.instance_count, mesh_task, record[0],
+		                     gpu_written);
 	}
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
@@ -1148,6 +1160,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    .max_groups     = limits.maxMeshWorkGroupCount[0],
 		    .max_instances  = limits.maxMeshWorkGroupCount[1],
 		    .max_total      = limits.maxMeshWorkGroupTotalCount,
+		    .instance_cap   = Config::GetGeometryInstanceCap(),
 		};
 		auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);

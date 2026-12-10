@@ -438,6 +438,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid draw count: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--geometry-instance-cap") {
+			if (!ParseUint32(value, options.config.geometry_instance_cap)) {
+				::printf("invalid instance count: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--trophy-duration") {
 			if (!ParseUint32(value, options.config.trophy_duration_seconds)) {
 				::printf("invalid trophy duration: %s\n", value.c_str());

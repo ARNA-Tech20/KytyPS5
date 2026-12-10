@@ -23,6 +23,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Par
 	uint     max_groups;
 	uint     max_instances;
 	uint     max_total;
+	uint     instance_cap;
 };
 layout(push_constant) uniform Push {
 	Params params;
@@ -33,7 +34,8 @@ taskPayloadSharedEXT uint payload[6];
 void main() {
 	Record   record        = Record(params.records + uint64_t(gl_WorkGroupID.x) * params.stride);
 	uint     count         = record.dwords[0];
-	uint     instances     = record.dwords[1];
+	// instance_cap is a diagnostic: all ones unless --geometry-instance-cap is given.
+	uint     instances     = min(record.dwords[1], params.instance_cap);
 	uint64_t index_address = params.index_address;
 	// The base vertex and first instance follow the first index in indexed records.
 	uint base = 2;

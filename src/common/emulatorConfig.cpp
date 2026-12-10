@@ -251,6 +251,13 @@ bool BasicSkipsGeometryShaders() {
 	return g_config->basic_gpu_features && !g_config->basic_geometry_shaders;
 }
 
+// --geometry-instance-cap draws at most that many instances of each indirect geometry-shader
+// record. A driver that survives a small number, and what the screen then shows, tells too much
+// work from wrong work from a shader the driver cannot run at all.
+uint32_t GetGeometryInstanceCap() {
+	return g_config->geometry_instance_cap == 0 ? UINT32_MAX : g_config->geometry_instance_cap;
+}
+
 bool TessellationEnabled() {
 	return g_config->tessellation_enabled;
 }

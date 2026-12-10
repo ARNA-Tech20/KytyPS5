@@ -21,7 +21,8 @@ namespace Libs::Graphics {
 void        RememberBuiltShader(const char* stage, uint64_t hash, uint64_t id);
 std::string RecentlyBuiltShaders();
 // ArnaSX: the geometry-shader draws sent last, for the report of a lost device.
-void        RememberGeometryDraw(uint64_t hash, uint32_t groups, uint32_t instances, bool indirect);
+void        RememberGeometryDraw(uint64_t hash, uint32_t groups, uint32_t instances, bool indirect,
+                                 uint32_t record_count, bool gpu_written);
 std::string RecentGeometryDraws();
 
 struct VulkanImage;
