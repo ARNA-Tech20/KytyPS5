@@ -322,6 +322,43 @@ void TestWindowsGuestRedZoneStaticPatcher() {
 		            static_cast<unsigned long long>(result.patched_memory_instruction_count), intact);
 	}
 
+	// ArnaSX: the same local kept under RBP instead, as code built with frame pointers has it:
+	// no instruction names RSP, yet the slot is below it.
+	{
+		Xbyak::CodeGenerator code(CODE_SIZE, reinterpret_cast<void*>(mapping));
+		code.push(code.rbp);
+		code.mov(code.rbp, code.rsp);
+		code.push(code.rbx); // RSP = RBP - 8
+		code.mov(code.rax, SENTINEL);
+		code.mov(code.qword[code.rbp - 32], code.rax); // RSP - 24, the slot the handler clears
+		code.mov(code.rax, code.ptr[code.rdi]);        // Faultable three-byte instruction.
+		code.mov(code.rax, code.qword[code.rbp - 32]);
+		code.mov(code.rcx, SENTINEL);
+		code.cmp(code.rax, code.rcx);
+		code.sete(code.al);
+		code.movzx(code.eax, code.al);
+		code.pop(code.rbx);
+		code.pop(code.rbp);
+		code.ret();
+		Check(test, Xbyak::GetError() == 0, "failed to generate frame-pointer red-zone fixture");
+		Check(test, Common::VirtualMemory::FlushInstructionCache(mapping, code.getSize()),
+		      "failed to flush generated test code");
+		reproduced &= !run_fault();
+		Loader::RegisterGuestInstructionPatchModule(reinterpret_cast<void*>(mapping), CODE_SIZE,
+		                                            reinterpret_cast<void*>(mapping + CODE_SIZE),
+		                                            TRAMPOLINE_SIZE);
+		const auto result =
+		    Loader::PatchGuestInstructions(mapping, code.getSize(), function_starts, true, false);
+		const bool intact = run_fault();
+		covered &= result.red_zone_function_count == 1 && result.memory_instruction_count >= 1 &&
+		           result.patched_memory_instruction_count == result.memory_instruction_count &&
+		           result.unrelocatable_memory_instruction_count == 0;
+		preserved &= intact;
+		std::printf("[host]    red-zone under the frame pointer patched=%llu preserved=%d\n",
+		            static_cast<unsigned long long>(result.patched_memory_instruction_count),
+		            intact);
+	}
+
 	Loader::UnregisterGuestInstructionPatchModule(reinterpret_cast<void*>(mapping));
 	RemoveVectoredExceptionHandler(handler);
 	VirtualFree(g_red_zone_fault_page, 0, MEM_RELEASE);
@@ -6071,6 +6108,154 @@ void TestUnreachedBitFieldPatches() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// ArnaSX: a module that lists only some of its functions (a game built without unwind tables for
+// most of its code). The others have to be found in the code itself, jump tables have to be found
+// in the read-only data that sits in another segment, and a function that keeps its locals under
+// RBP below RSP has to count as one that uses its red zone.
+void TestUnlistedFunctionPatches() {
+	const char*        test      = "UnlistedFunctionPatches";
+	constexpr uint64_t code_size = 0x10000;
+	constexpr uint64_t text_size = 0x1000;
+	constexpr uint64_t table     = 0x2000; // in the module, outside the code segment
+	const auto         mapping   = Libs::LibKernel::Memory::AllocateProgramMemory(
+        0x90c000000, code_size * 2, Common::VirtualMemory::Mode::ExecuteReadWrite,
+        "unlisted_function_test");
+	Check(test, mapping != 0, "failed to allocate unlisted function test code");
+	InstructionTestScope restore {mapping, code_size * 2};
+	restore.InstallHandler(test);
+	std::memset(reinterpret_cast<void*>(mapping), 0xcc, text_size);
+	std::memset(reinterpret_cast<void*>(mapping + text_size), 0, code_size - text_size);
+	Loader::RegisterGuestInstructionPatchModule(reinterpret_cast<void*>(mapping), code_size,
+	                                            reinterpret_cast<void*>(mapping + code_size),
+	                                            code_size);
+	using Bytes         = std::vector<uint8_t>;
+	using GuestFunction = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
+	const auto put      = [](Bytes& bytes, std::initializer_list<uint8_t> values) {
+        bytes.insert(bytes.end(), values);
+	};
+	const auto place = [mapping](uint64_t offset, const Bytes& bytes) {
+		std::memcpy(reinterpret_cast<void*>(mapping + offset), bytes.data(), bytes.size());
+	};
+	const auto put_rel32 = [](Bytes& bytes, uint64_t from_offset, uint64_t to_offset) {
+		// from_offset: where the four bytes go; the displacement counts from their end.
+		const auto value = static_cast<int32_t>(to_offset - (from_offset + 4));
+		for (int shift = 0; shift < 32; shift += 8) {
+			bytes.push_back(static_cast<uint8_t>(value >> shift));
+		}
+	};
+	const std::initializer_list<uint8_t> load {0x66, 0x48, 0x0f, 0x6e, 0xce}; // movq xmm1,rsi
+	const std::initializer_list<uint8_t> low {0x66, 0x0f, 0x78, 0xc1, 8, 4};  // extrq xmm1,8,4
+	const std::initializer_list<uint8_t> high {0x66, 0x0f, 0x78, 0xc1, 8, 8}; // extrq xmm1,8,8
+	const std::initializer_list<uint8_t> get {0x66, 0x48, 0x0f, 0x7e, 0xc8};  // movq rax,xmm1
+
+	// 0x000: the one listed function.
+	place(0x000, {0x31, 0xc0, 0xc3}); // xor eax,eax; ret
+
+	// 0x010: an unlisted function after int3 fill.
+	Bytes code;
+	put(code, load);
+	put(code, low);
+	put(code, get);
+	put(code, {0xc3});
+	place(0x010, code);
+
+	// 0x040: an unlisted function whose slow path sits on a 16-byte boundary after a return and
+	// int3, and even sets up a frame: a conditional jump lands there, so it is no function.
+	code.clear();
+	put(code, {0x48, 0x85, 0xff}); // test rdi,rdi
+	put(code, {0x0f, 0x84});       // jz slow path
+	put_rel32(code, 0x040 + code.size(), 0x060);
+	put(code, {0x31, 0xc0, 0xc3}); // xor eax,eax; ret
+	place(0x040, code);
+	code.clear();
+	put(code, {0x55, 0x48, 0x89, 0xe5}); // push rbp; mov rbp,rsp
+	put(code, load);
+	put(code, low);
+	put(code, get);
+	put(code, {0x5d, 0xc3}); // pop rbp; ret
+	place(0x060, code);
+
+	// Two functions with a switch each. Their jump tables are in the "read-only data".
+	const auto place_switch = [&](uint64_t start, uint64_t table_offset, bool slot) {
+		Bytes body;
+		if (slot) {
+			// The index is kept, checked and reloaded under RBP, below RSP.
+			put(body, {0x55, 0x48, 0x89, 0xe5}); // push rbp; mov rbp,rsp
+			put(body, {0x48, 0x89, 0x7d, 0xf8}); // mov [rbp-8],rdi
+			put(body, {0x83, 0x7d, 0xf8, 0x01}); // cmp dword ptr [rbp-8],1
+		} else {
+			put(body, {0x48, 0x83, 0xff, 0x01}); // cmp rdi,1
+		}
+		put(body, {0x77, 0x00}); // ja default
+		const size_t branch = body.size() - 1;
+		if (slot) {
+			put(body, {0x48, 0x8b, 0x7d, 0xf8}); // mov rdi,[rbp-8]
+		}
+		put(body, {0x48, 0x8d, 0x0d}); // lea rcx,[rip+table]
+		put_rel32(body, start + body.size(), table_offset);
+		put(body, {0x48, 0x63, 0x04, 0xb9}); // movsxd rax,dword ptr [rcx+rdi*4]
+		put(body, {0x48, 0x01, 0xc8});       // add rax,rcx
+		put(body, {0xff, 0xe0});             // jmp rax
+		std::array<int32_t, 2> entries {};
+		for (size_t index = 0; index < entries.size(); ++index) {
+			entries[index] = static_cast<int32_t>(start + body.size() - table_offset);
+			put(body, load);
+			put(body, index == 0 ? low : high);
+			put(body, get);
+			if (slot) {
+				put(body, {0x5d});
+			}
+			put(body, {0xc3});
+		}
+		body[branch] = static_cast<uint8_t>(body.size() - (branch + 1));
+		put(body, {0x31, 0xc0}); // default: xor eax,eax
+		if (slot) {
+			put(body, {0x5d});
+		}
+		put(body, {0xc3});
+		place(start, body);
+		std::memcpy(reinterpret_cast<void*>(mapping + table_offset), entries.data(),
+		            sizeof(entries));
+	};
+	place_switch(0x090, table, false);
+	place_switch(0x100, table + 0x10, true);
+
+	const std::array<uintptr_t, 1>             starts {mapping};
+	const Loader::GuestInstructionHostFeatures without_sse4a {
+	    .sse4a = false, .rdpid = true, .clwb = true, .clzero = true, .monitorx = true};
+	const auto patched =
+	    Loader::PatchGuestInstructions(mapping, text_size, starts, true, true, without_sse4a);
+	Check(test, patched.listed_function_count == 1 && patched.found_function_count == 4,
+	      "unlisted functions were not found, or a block inside a function was taken for one");
+	Check(test,
+	      patched.extrq.found == 6 && patched.extrq.native == 6 &&
+	          patched.unreached_bit_field_count == 0,
+	      "code behind a jump table in another segment, or in an unlisted function, was not "
+	      "walked");
+	Check(test,
+	      patched.red_zone_function_count == 1 && patched.memory_instruction_count >= 3 &&
+	          patched.patched_memory_instruction_count == patched.memory_instruction_count,
+	      "a function keeping locals under RBP below RSP was not protected");
+
+	const uint64_t value = 0x0123456789abcdefull;
+	const auto     call  = [mapping](uint64_t offset, uint64_t selector, uint64_t argument) {
+        return reinterpret_cast<GuestFunction>(mapping + offset)(selector, argument);
+	};
+	const auto traps = g_instruction_traps;
+	Check(test,
+	      call(0x000, 0, value) == 0 && call(0x010, 0, value) == 0xde &&
+	          call(0x040, 0, value) == 0xde && call(0x040, 1, value) == 0,
+	      "an unlisted function gives a wrong result after patching");
+	for (const uint64_t start: {uint64_t {0x090}, uint64_t {0x100}}) {
+		Check(test,
+		      call(start, 0, value) == 0xde && call(start, 1, value) == 0xcd &&
+		          call(start, 2, value) == 0,
+		      "a switch gives a wrong result after patching");
+	}
+	Check(test, g_instruction_traps == traps, "an instruction in walked code still trapped");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestCpuExtensionPatches() {
 	const char*        test      = "CpuExtensionPatches";
 	constexpr uint64_t code_size = 0x4000;
@@ -6742,8 +6927,9 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--cpu-extensions-only") == 0) {
 		RunTest(TestCpuExtensionContexts);
 		RunTest(TestPackedBitFieldInsert);
-                RunTest(TestUnreachedBitFieldPatches);
-                RunTest(TestCpuExtensionPatches);
+		RunTest(TestUnreachedBitFieldPatches);
+		RunTest(TestUnlistedFunctionPatches);
+		RunTest(TestCpuExtensionPatches);
 		RunTest(TestTimeStampCounterPatches);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
@@ -6770,8 +6956,9 @@ int main(int argc, char** argv) {
 	RunTest(TestPackedBitFieldExtract);
 	RunTest(TestCpuExtensionContexts);
 	RunTest(TestPackedBitFieldInsert);
-        RunTest(TestUnreachedBitFieldPatches);
-        RunTest(TestCpuExtensionPatches);
+	RunTest(TestUnreachedBitFieldPatches);
+	RunTest(TestUnlistedFunctionPatches);
+	RunTest(TestCpuExtensionPatches);
 	RunTest(TestTimeStampCounterPatches);
 #endif
 	RunTest(TestWindowsGuestRedZoneStaticPatcher);

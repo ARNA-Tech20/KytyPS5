@@ -50,6 +50,10 @@ struct GuestInstructionPatchResult {
 	uint64_t               indirect_red_zone_function_count         = 0;
 	// ArnaSX: EXTRQ/INSERTQ found in code the walk from a function's start did not reach, and how
 	// many of them were moved to a trampoline. The rest still trap where they stand.
+	// ArnaSX: functions the module lists in its unwind tables, and functions found besides them
+	// in the code itself.
+	uint64_t               listed_function_count               = 0;
+	uint64_t               found_function_count                = 0;
 	uint64_t               unreached_bit_field_count           = 0;
 	uint64_t               protected_unreached_bit_field_count = 0;
 	// Places whose bytes read as EXTRQ/INSERTQ but where there was not enough evidence that an

@@ -10,6 +10,7 @@
 #include <Zydis/Zydis.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <climits>
 #include <cstring>
@@ -90,6 +91,11 @@ static bool HandleTrampolineError(PatchModule* module, int error) {
 	if (!module->trampoline_exhaustion_reported) {
 		LOGF("Guest instruction trampoline space exhausted for module %p\n",
 		     static_cast<void*>(module->start));
+		// ArnaSX: in the console log too. What could not be moved from here on stays as it was.
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Guest instruction patches: the space for moved instructions of the module at "
+		    "0x{:x} is used up; the rest of its code is left as it is\n",
+		    reinterpret_cast<uintptr_t>(module->start)));
 		module->trampoline_exhaustion_reported = true;
 	}
 	return true;
@@ -396,17 +402,30 @@ ResolveBoundedJumpTable(const DecodedFunction& function, uintptr_t branch_addres
 	constexpr size_t         MaxPatternInstructions = 64;
 	std::optional<size_t>    table_size;
 	std::optional<uintptr_t> guarded_path_start;
-	auto                     cursor = load;
+	// ArnaSX: the index may be checked while it is still in its stack slot and loaded afterwards:
+	//     cmp dword ptr [rbp-0x38], 3; ja default; mov rdi, [rbp-0x38]; ...; movsxd rdi,
+	//     [r10+rdi*4]
+	// Once that load is met, the search goes on for a compare of the same slot.
+	std::optional<ZydisDecodedOperandMem> index_slot;
+	const auto is_index_slot = [&index_slot](const ZydisDecodedOperand& operand) {
+		return operand.type == ZYDIS_OPERAND_TYPE_MEMORY && operand.mem.base == index_slot->base &&
+		       operand.mem.index == ZYDIS_REGISTER_NONE &&
+		       operand.mem.disp.value == index_slot->disp.value;
+	};
+	auto cursor = load;
 	for (size_t count = 0; count < MaxPatternInstructions; ++count) {
 		cursor = previous_contiguous(cursor);
 		if (cursor == function.instructions.end()) {
 			break;
 		}
 		const auto& decoded = cursor->second;
-		if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_CMP &&
-		    decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-		    IsSameRegister(decoded.operands[0].reg.value, index_reg) &&
-		    decoded.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+		const bool  compares_index =
+		    decoded.instruction.mnemonic == ZYDIS_MNEMONIC_CMP &&
+		    decoded.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+		    (index_slot ? is_index_slot(decoded.operands[0]) && decoded.operands[0].size >= 32
+		                : decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+		                      IsSameRegister(decoded.operands[0].reg.value, index_reg));
+		if (compares_index) {
 			const uintptr_t next_address  = decoded.address + decoded.instruction.length;
 			const auto      bounds_branch = function.instructions.find(next_address);
 			if (bounds_branch == function.instructions.end()) {
@@ -428,7 +447,33 @@ ResolveBoundedJumpTable(const DecodedFunction& function, uintptr_t branch_addres
 			guarded_path_start = next_address + bounds_branch->second.instruction.length;
 			break;
 		}
+		if (index_slot) {
+			// Anything that could change the slot between the compare and the load ends it.
+			const bool writes_memory = std::ranges::any_of(
+			    std::span {decoded.operands}.first(decoded.instruction.operand_count),
+			    [](const ZydisDecodedOperand& operand) {
+				    return operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+				           (operand.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+			    });
+			if (writes_memory || decoded.changes_stack_pointer ||
+			    decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL ||
+			    WritesRegister(decoded, index_slot->base)) {
+				return std::nullopt;
+			}
+			continue;
+		}
 		if (WritesRegister(decoded, index_reg)) {
+			const auto& operands = decoded.operands;
+			if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_MOV &&
+			    operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+			    IsSameRegister(operands[0].reg.value, index_reg) && operands[0].size >= 32 &&
+			    operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+			    (operands[1].mem.base == ZYDIS_REGISTER_RBP ||
+			     operands[1].mem.base == ZYDIS_REGISTER_RSP) &&
+			    operands[1].mem.index == ZYDIS_REGISTER_NONE) {
+				index_slot = operands[1].mem;
+				continue;
+			}
 			return std::nullopt;
 		}
 	}
@@ -523,6 +568,85 @@ ResolveBoundedJumpTable(const DecodedFunction& function, uintptr_t branch_addres
 	return resolved_targets;
 }
 
+// ArnaSX: a leaf function that keeps a frame pointer reaches its red zone through RBP, not RSP:
+//
+//     push rbp; mov rbp, rsp; push r15; push r14; ...   (no `sub rsp`)
+//     mov [rbp-0x50], rsi                               (below RSP: the red zone)
+//
+// Code built with frame pointers, as console games are, has this in every leaf with spilled
+// locals. An exception that arrives inside such a function on Windows wipes those locals just the
+// same, so the function has to count as one that uses its red zone.
+bool UsesRedZoneThroughFramePointer(const DecodedFunction& function, uintptr_t function_start) {
+	auto instruction = function.instructions.find(function_start);
+	if (instruction == function.instructions.end()) {
+		return false;
+	}
+	const auto next = [&function](auto current) {
+		const auto following = std::next(current);
+		return following != function.instructions.end() &&
+		               current->first + current->second.instruction.length == following->first
+		           ? following
+		           : function.instructions.end();
+	};
+	const auto is_register = [](const ZydisDecodedOperand& operand, ZydisRegister reg) {
+		return operand.type == ZYDIS_OPERAND_TYPE_REGISTER && operand.reg.value == reg;
+	};
+	// push rbp
+	if (instruction->second.instruction.mnemonic != ZYDIS_MNEMONIC_PUSH ||
+	    !is_register(instruction->second.operands[0], ZYDIS_REGISTER_RBP)) {
+		return false;
+	}
+	instruction = next(instruction);
+	// mov rbp, rsp
+	if (instruction == function.instructions.end() ||
+	    instruction->second.instruction.mnemonic != ZYDIS_MNEMONIC_MOV ||
+	    !is_register(instruction->second.operands[0], ZYDIS_REGISTER_RBP) ||
+	    !is_register(instruction->second.operands[1], ZYDIS_REGISTER_RSP)) {
+		return false;
+	}
+	// How far RSP ends up below RBP: the pushes and the `sub rsp` in the straight-line code that
+	// follows, up to the first jump or call.
+	s64 depth = 0;
+	for (instruction = next(instruction); instruction != function.instructions.end();
+	     instruction = next(instruction)) {
+		const auto& decoded = instruction->second;
+		if (decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL ||
+		    decoded.instruction.meta.category == ZYDIS_CATEGORY_COND_BR ||
+		    IsControlFlowTerminator(decoded.instruction)) {
+			break;
+		}
+		if (!decoded.changes_stack_pointer) {
+			continue;
+		}
+		const bool push  = decoded.instruction.mnemonic == ZYDIS_MNEMONIC_PUSH;
+		const bool lower = decoded.instruction.mnemonic == ZYDIS_MNEMONIC_SUB &&
+		                   is_register(decoded.operands[0], ZYDIS_REGISTER_RSP);
+		if (!decoded.stack_pointer_delta.has_value()) {
+			// RSP moves in a way that is not followed here (and rsp, -32): the depth is not
+			// known, so nothing is claimed about this function.
+			return false;
+		}
+		if (!push && !lower) {
+			// A pop or an `add rsp`: the function is on its way out.
+			break;
+		}
+		depth -= *decoded.stack_pointer_delta;
+	}
+	for (const auto& [address, decoded]: function.instructions) {
+		for (u8 index = 0; index < decoded.instruction.operand_count_visible; ++index) {
+			const auto& operand = decoded.operands[index];
+			if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+			    operand.mem.base == ZYDIS_REGISTER_RBP &&
+			    operand.mem.index == ZYDIS_REGISTER_NONE && operand.mem.disp.size != 0 &&
+			    operand.mem.disp.value < -depth &&
+			    operand.mem.disp.value >= -depth - static_cast<s64>(GuestRedZoneSize)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
                                uintptr_t segment_start, uintptr_t segment_end) {
 	DecodedFunction               function;
@@ -579,6 +703,9 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 			if (resolved_indirect_branches.contains(branch_address)) {
 				continue;
 			}
+			// ArnaSX: segment_start/segment_end bound where a jump table may lie. The caller
+			// passes the module's whole image: tables are read-only data, and the console's
+			// linker puts that in a segment of its own, apart from the code.
 			const auto targets = ResolveBoundedJumpTable(function, branch_address, function_start,
 			                                             function_end, segment_start, segment_end);
 			if (!targets) {
@@ -598,6 +725,12 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 		}
 	}
 	function.has_indirect_branch = indirect_branches.size() != resolved_indirect_branches.size();
+	if (!function.uses_red_zone && UsesRedZoneThroughFramePointer(function, function_start)) {
+		// Which bytes are in use at which instruction is not worked out for this form: every
+		// byte counts as in use everywhere in the function.
+		function.uses_red_zone                           = true;
+		function.requires_conservative_red_zone_tracking = true;
+	}
 	return function;
 }
 
@@ -1091,10 +1224,12 @@ void TrapUnrelocatedInstructions(const PatchModule& module, const DecodedFunctio
 		if (NeedsTrapRedZoneProtection(decoded)) {
 			if (rewrite.replacement != InstructionReplacement::ReciprocalSquareRoot) {
 				// Leaving an unsupported instruction unchanged still traps with a live red zone.
-				EXIT("AMD CPU compatibility: cannot safely trap %s at %p (guest red zone is "
-				     "live)\n",
-				     ZydisMnemonicGetString(decoded.instruction.mnemonic),
-				     reinterpret_cast<void*>(address));
+				// ArnaSX: say so and go on. The game may never run this instruction, and one
+				// that does is named again in the log when it traps.
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "AMD CPU compatibility: {} at 0x{:x} could not be moved and its function "
+				    "uses the red zone; it is left in place\n",
+				    ZydisMnemonicGetString(decoded.instruction.mnemonic), address));
 			}
 			continue;
 		}
@@ -1729,6 +1864,153 @@ void FindBitFieldEncodings(uintptr_t start, uintptr_t end, std::vector<uintptr_t
 	}
 }
 
+// ArnaSX: what one straight-line pass over a code segment tells.
+//
+// A module lists its functions in its unwind tables, and the patcher works function by function.
+// A game built without unwind tables for most of its code lists only a few of them (18,700 for 145
+// MB of code in the case that prompted this), and everything else was treated as the unreachable
+// tail of some listed function and left unprotected.
+//
+// The linker fills the space between functions with int3 and starts each on a 16-byte boundary,
+// so a function that is not listed can still be told: an instruction on such a boundary, right
+// after a return, a jump or ud2 followed by int3 fill. Without the fill, or after a call that
+// does not return, the boundary has to be the target of a direct call as well. A boundary that a
+// conditional jump lands on is never taken: that is a block inside a function (a slow path set
+// apart, which may even begin with `push rbp; mov rbp, rsp`), and cutting a function in two there
+// would hide from each half what the other does.
+//
+// The pass also notes every target of a direct jump. A jump from one of these functions into
+// another (a split-off cold part jumping back) is then known to the function it lands in, and no
+// group of instructions is ever moved from under it.
+struct SegmentSurvey {
+	uintptr_t              start = 0;
+	uintptr_t              end   = 0;
+	std::vector<u64>       jump_targets;        // one bit per byte of the segment
+	std::vector<u64>       conditional_targets; // the same, for conditional jumps only
+	std::vector<uintptr_t> function_starts;
+
+	void MarkJumpTarget(uintptr_t address, bool conditional) {
+		if (address >= start && address < end) {
+			const auto bit = address - start;
+			jump_targets[bit / 64] |= u64 {1} << (bit % 64);
+			if (conditional) {
+				conditional_targets[bit / 64] |= u64 {1} << (bit % 64);
+			}
+		}
+	}
+
+	[[nodiscard]] bool IsConditionalTarget(uintptr_t address) const {
+		const auto bit = address - start;
+		return ((conditional_targets[bit / 64] >> (bit % 64)) & 1u) != 0;
+	}
+
+	void AddJumpTargets(DecodedFunction* function, uintptr_t function_start,
+	                    uintptr_t function_end) const {
+		if (jump_targets.empty()) {
+			return;
+		}
+		for (uintptr_t bit = function_start - start; bit < function_end - start;) {
+			const u64 word = jump_targets[bit / 64] >> (bit % 64);
+			if (word == 0) {
+				bit = (bit / 64 + 1) * 64;
+				continue;
+			}
+			bit += static_cast<uintptr_t>(std::countr_zero(word));
+			if (bit < function_end - start) {
+				function->branch_targets.insert(start + bit);
+			}
+			++bit;
+		}
+	}
+};
+
+SegmentSurvey SurveySegment(uintptr_t segment_start, uintptr_t segment_end,
+                            std::span<const uintptr_t> listed_starts) {
+	constexpr uintptr_t FunctionAlignment = 16;
+	SegmentSurvey       survey {.start = segment_start, .end = segment_end};
+	survey.jump_targets.resize((segment_end - segment_start + 63) / 64);
+	survey.conditional_targets.resize(survey.jump_targets.size());
+
+	struct Boundary {
+		uintptr_t address;
+		bool      after_fill;
+	};
+	std::vector<Boundary>         boundaries;
+	std::unordered_set<uintptr_t> call_targets;
+	ZydisDecodedInstruction       instruction;
+	bool                          after_end  = false; // the last instruction ended a function
+	bool                          after_call = false; // ... or was a call, which may not return
+	bool                          after_fill = false; // ... and int3 fill followed it
+	size_t                        listed     = 0;
+	for (uintptr_t address = segment_start; address < segment_end;) {
+		while (listed < listed_starts.size() && listed_starts[listed] < address) {
+			++listed;
+		}
+		const u8 length = DecodeLength(address, segment_end, &instruction);
+		if (length == 0) {
+			++address;
+			after_end = after_call = after_fill = false;
+			continue;
+		}
+		if (listed < listed_starts.size() && listed_starts[listed] > address &&
+		    listed_starts[listed] < address + length) {
+			// Out of step with a function the module lists: fall in with it.
+			address   = listed_starts[listed];
+			after_end = after_call = after_fill = false;
+			continue;
+		}
+		if (instruction.mnemonic == ZYDIS_MNEMONIC_INT3) {
+			if (after_call) {
+				// int3 can only follow a call that does not return: the function ends here,
+				// but the fill alone is not taken as proof of that.
+				after_end = true;
+			} else {
+				after_fill = after_end;
+			}
+			++address;
+			continue;
+		}
+		if (after_end && instruction.mnemonic == ZYDIS_MNEMONIC_NOP) {
+			address += length;
+			continue;
+		}
+		if (after_end && address % FunctionAlignment == 0) {
+			boundaries.push_back({address, after_fill});
+		}
+		after_end = instruction.meta.category == ZYDIS_CATEGORY_RET ||
+		            instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+		            instruction.mnemonic == ZYDIS_MNEMONIC_UD2;
+		after_call = instruction.meta.category == ZYDIS_CATEGORY_CALL;
+		after_fill = false;
+		if ((instruction.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0 &&
+		    instruction.raw.imm[0].is_relative) {
+			const uintptr_t target =
+			    address + length + static_cast<uintptr_t>(instruction.raw.imm[0].value.s);
+			if (instruction.meta.category == ZYDIS_CATEGORY_CALL) {
+				if (target >= segment_start && target < segment_end) {
+					call_targets.insert(target);
+				}
+			} else if (instruction.meta.category == ZYDIS_CATEGORY_COND_BR ||
+			           instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+				survey.MarkJumpTarget(target, instruction.meta.category == ZYDIS_CATEGORY_COND_BR);
+			}
+		}
+		address += length;
+	}
+
+	for (const auto& boundary: boundaries) {
+		if (std::ranges::binary_search(listed_starts, boundary.address) ||
+		    survey.IsConditionalTarget(boundary.address)) {
+			continue;
+		}
+		if (boundary.after_fill || call_targets.contains(boundary.address)) {
+			survey.function_starts.push_back(boundary.address);
+		}
+	}
+	survey.conditional_targets = {};
+	return survey;
+}
+
 struct UnreachedSweep {
 	PatchModule*                 module;
 	GuestInstructionPatchResult* result;
@@ -1851,6 +2133,16 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 	const auto unique_end = std::ranges::unique(starts).begin();
 	starts.erase(unique_end, starts.end());
 
+	// ArnaSX: functions the module does not list, and where direct jumps land.
+	SegmentSurvey survey;
+	if (!tsc_only) {
+		survey                       = SurveySegment(segment_addr, segment_end, starts);
+		result.listed_function_count = starts.size();
+		result.found_function_count  = survey.function_starts.size();
+		starts.insert(starts.end(), survey.function_starts.begin(), survey.function_starts.end());
+		std::ranges::sort(starts);
+	}
+
 	std::unique_lock lock {module->mutex};
 	const size_t     trampoline_begin = module->trampoline_gen.getSize();
 	bool analyze_red_zone = protect_memory;
@@ -1877,7 +2169,11 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 		}
 
 		++result.function_count;
-		auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+		// Jump tables are looked for in the whole image of the module, not only in this segment.
+		auto function =
+		    DecodeFunction(function_start, function_end, reinterpret_cast<uintptr_t>(module->start),
+		                   reinterpret_cast<uintptr_t>(module->end));
+		survey.AddJumpTargets(&function, function_start, function_end);
 		if (analyze_red_zone) {
 			AnalyzeRedZoneLiveness(function);
 		}

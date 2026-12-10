@@ -1867,7 +1867,18 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	const bool patch_guest_instructions =
 	    protect_memory_faults || emulate_amd || tsc_multiplier != 0;
 
-	constexpr uint64_t INSTRUCTION_TRAMPOLINE_SIZE = 8u * 1024u * 1024u;
+	// ArnaSX: every instruction that is moved out of the way needs some 20 to 40 bytes here. A game
+	// with 145 MB of code, most of it in functions that had to be found first, needs far more than
+	// the 8 MiB that did for a module listing all its functions: as much as its code, to be safe.
+	uint64_t executable_size = 0;
+	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+		if (phdr[i].p_type == PT_LOAD && (phdr[i].p_flags & PF_X) != 0) {
+			executable_size += phdr[i].p_memsz;
+		}
+	}
+	const uint64_t INSTRUCTION_TRAMPOLINE_SIZE = std::max<uint64_t>(
+	    8u * 1024u * 1024u,
+	    AlignUp(std::min<uint64_t>(executable_size, 1024u * 1024u * 1024u), GUEST_PAGE_SIZE));
 	if (patch_guest_instructions) {
 		EXIT_IF(INSTRUCTION_TRAMPOLINE_SIZE > UINT64_MAX - program->mapped_size);
 		program->mapped_size += INSTRUCTION_TRAMPOLINE_SIZE;
@@ -1982,6 +1993,11 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		uint64_t                    unreached_found     = 0;
 		uint64_t                    unreached_protected = 0;
 		uint64_t                    unreached_uncertain = 0;
+		uint64_t                    listed_functions    = 0;
+		uint64_t                    found_functions     = 0;
+		uint64_t                    red_zone_functions  = 0;
+		uint64_t                    protected_memory    = 0;
+		uint64_t                    exposed_memory      = 0;
 		for (const auto& [segment_addr, segment_size]: executable_segments) {
 			const auto result = PatchGuestInstructions(
 			    segment_addr, segment_size, function_starts, protect_memory_faults, emulate_amd,
@@ -1997,6 +2013,14 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			unreached_found += result.unreached_bit_field_count;
 			unreached_protected += result.protected_unreached_bit_field_count;
 			unreached_uncertain += result.uncertain_bit_field_count;
+			listed_functions += result.listed_function_count;
+			found_functions += result.found_function_count;
+			red_zone_functions += result.red_zone_function_count;
+			protected_memory += result.patched_memory_instruction_count;
+			exposed_memory +=
+			    result.memory_instruction_count >= result.patched_memory_instruction_count
+			        ? result.memory_instruction_count - result.patched_memory_instruction_count
+			        : 0;
 			if (protect_memory_faults) {
 				LOGF("Windows guest red-zone patching: %s, functions=%" PRIu64 ", red_zone=%" PRIu64
 				     ", memory=%" PRIu64 ", patched=%" PRIu64 ", short=%" PRIu64 ", stack=%" PRIu64
@@ -2009,6 +2033,15 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 				     result.control_flow_memory_instruction_count,
 				     result.unrelocatable_memory_instruction_count);
 			}
+		}
+		if (have_function_starts && (found_functions != 0 || red_zone_functions != 0)) {
+			// ArnaSX: what was done for the module as a whole, in the console log too.
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Guest instruction patches: {} lists {} functions, {} more were found in its "
+			    "code; {} use the red zone: {} memory instructions protected, {} could not be "
+			    "moved\n",
+			    module_name, listed_functions, found_functions, red_zone_functions,
+			    protected_memory, exposed_memory));
 		}
 		if (totals.rdtsc.found != 0) {
 			Log::WriteToConsoleAndLog(
