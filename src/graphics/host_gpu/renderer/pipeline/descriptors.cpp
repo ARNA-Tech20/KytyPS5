@@ -34,6 +34,7 @@
 #include <bit>
 #include <fmt/format.h>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -754,6 +755,49 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 }
 
+// ArnaSX: a geometry shader's loops run as long as the tables it reads say. When a driver stops
+// answering in one, the first words of each table at its first draw show whether the game's
+// data or the translation is at fault. Once per shader.
+static void
+DescribeGeometryShaderBuffers(const ShaderRecompiler::IR::CompiledShaderInfo&    program,
+                              const std::vector<PreparedBindings::BufferSource>& sources) {
+	if (program.stage != ShaderType::Mesh) {
+		return;
+	}
+	static std::mutex            seen_mutex;
+	static std::vector<uint64_t> seen;
+	{
+		std::scoped_lock lock(seen_mutex);
+		if (std::find(seen.begin(), seen.end(), program.shader_hash) != seen.end()) {
+			return;
+		}
+		seen.push_back(program.shader_hash);
+	}
+	auto text = fmt::format("Geometry shader 0x{:016x} first draw, {} tables:\n",
+	                        program.shader_hash, sources.size());
+	for (size_t index = 0; index < sources.size(); index++) {
+		const auto& source = sources[index];
+		if (source.address == 0 || source.size == 0) {
+			text += fmt::format("  table {}: none\n", index);
+			continue;
+		}
+		uint32_t   words[8] {};
+		const auto bytes = std::min<uint64_t>(source.size, sizeof(words)) & ~uint64_t {3};
+		const bool read  = bytes != 0 && Libs::LibKernel::Memory::TryReadBufferBacking(
+                                            source.address, words, bytes);
+		text += fmt::format("  table {}: 0x{:012x}, {} bytes:", index, source.address, source.size);
+		if (!read) {
+			text += " unreadable\n";
+			continue;
+		}
+		for (uint64_t word = 0; word < bytes / 4; word++) {
+			text += fmt::format(" {:08x}", words[word]);
+		}
+		text += fmt::format(" (first as a number: {})\n", std::bit_cast<float>(words[0]));
+	}
+	Log::WriteToConsoleAndLog(text);
+}
+
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
 	auto& cache = m_context.GetBufferCache();
@@ -806,6 +850,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			}
 			source = {address, size, cache.FindBuffer(address, size)};
 		}
+		DescribeGeometryShaderBuffers(program, prepared.buffer_sources);
 	}
 }
 
