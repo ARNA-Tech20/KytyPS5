@@ -13,12 +13,14 @@
 #include <bitset>
 #include <climits>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <unordered_set>
 #include <vector>
 #include <xbyak/xbyak.h>
@@ -63,6 +65,8 @@ static std::map<u64, PatchModule> g_patch_modules;
 static std::mutex                       g_trap_sites_mutex;
 static std::vector<std::pair<u64, u64>> g_module_ranges;
 static std::unordered_set<u64>          g_arranged_trap_sites;
+// Code segments the unreached-code pass went over, for explaining a trap it did not prevent.
+static std::vector<std::pair<u64, u64>> g_swept_segments;
 
 static void NoteArrangedTrapSite(uintptr_t address) {
 	std::scoped_lock lock {g_trap_sites_mutex};
@@ -1586,20 +1590,126 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 // ArnaSX: EXTRQ and INSERTQ in code the walk from a function's start never reached.
 //
 // DecodeFunction follows jumps from the first instruction. Whatever is only entered through a jump
-// table it cannot resolve, through an exception landing pad, or after an instruction it cannot
-// decode stays unseen, and an EXTRQ/INSERTQ in there used to be left as it was. On a host without
-// SSE4a it then raised #UD where it stood. On Windows the kernel builds the exception frame right
-// below RSP, over the 128 bytes a SysV leaf function keeps its locals in, so the function carried
-// on with locals that had been overwritten: silent corruption that surfaces somewhere else, later.
+// table it cannot resolve, through an exception landing pad, or after an instruction that ends a
+// block (the console's `int 0x41` break is one) stays unseen, and an EXTRQ/INSERTQ in there used to
+// be left as it was. On a host without SSE4a it then raised #UD where it stood. On Windows the
+// kernel builds the exception frame right below RSP, over the 128 bytes a SysV leaf function keeps
+// its locals in, so the function carried on with locals that had been overwritten: silent
+// corruption that surfaces somewhere else, later.
 //
-// What the walk left out is decoded here in a straight line from the end of the code that was
-// reached, and each bit-field instruction that can hold a near jump (the immediate forms can) is
-// moved to a trampoline that keeps clear of the red zone. Nothing is known about which of these
-// instructions are jump targets, so only the instruction itself is replaced, never its neighbours.
+// So every place in the unseen bytes that holds the encoding of one of these instructions is
+// looked at on its own. It is moved to a trampoline that keeps clear of the red zone when there is
+// good evidence that an instruction really starts there:
+//   - decoding in a straight line from the end of the code that was reached arrives exactly at it,
+//     or
+//   - decoding from every byte of a stretch well before it arrives exactly at it. Streams of x86
+//     instructions that start out of step fall into step within a few instructions, so when all
+//     of them agree, that is where the instructions are;
+// and what follows it decodes as code as well. Nothing is known about which instructions are jump
+// targets, so only the instruction itself is replaced, never its neighbours.
 namespace {
 
-bool MayHoldBitFieldInstruction(uintptr_t start, uintptr_t end) {
-	// 66/F2 [REX] 0F 78|79
+u8 DecodeLength(uintptr_t address, uintptr_t end, ZydisDecodedInstruction* instruction) {
+	if (address >= end) {
+		return 0;
+	}
+	const auto size = std::min<uintptr_t>(end - address, ZYDIS_MAX_INSTRUCTION_LENGTH);
+	if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(
+	        &GetDecoder(), nullptr, reinterpret_cast<const void*>(address), size, instruction))) {
+		return 0;
+	}
+	return instruction->length;
+}
+
+// Instructions a compiler does not put in a game's code. Meeting one means the bytes being decoded
+// are not code, or are not being read from an instruction's first byte.
+bool IsUnlikelyInGuestCode(uintptr_t address, const ZydisDecodedInstruction& instruction) {
+	if ((instruction.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) != 0 ||
+	    instruction.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) {
+		return true;
+	}
+	switch (instruction.meta.category) {
+		case ZYDIS_CATEGORY_IO:
+		case ZYDIS_CATEGORY_IOSTRINGOP: return true;
+		default: break;
+	}
+	switch (instruction.mnemonic) {
+		case ZYDIS_MNEMONIC_INT1:
+		case ZYDIS_MNEMONIC_INTO: return true;
+		default: break;
+	}
+	// `add [memory], r8`, opcode 00: what data with zero bytes in it decodes to, over and over.
+	// Compiled code has it now and then; a stretch that does is simply not judged.
+	return instruction.opcode == 0x00 && instruction.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT &&
+	       (instruction.attributes & ZYDIS_ATTRIB_HAS_MODRM) != 0 && instruction.raw.modrm.mod != 3;
+}
+
+enum class Arrival { OnTarget, Past, Broken };
+
+// Decodes in a straight line from `start` and says whether an instruction begins at `target`.
+Arrival DecodeUpTo(uintptr_t start, uintptr_t target, uintptr_t end) {
+	const uintptr_t         limit = std::min(end, target + ZYDIS_MAX_INSTRUCTION_LENGTH);
+	ZydisDecodedInstruction instruction;
+	uintptr_t               address = start;
+	while (address < target) {
+		const u8 length = DecodeLength(address, limit, &instruction);
+		if (length == 0 || IsUnlikelyInGuestCode(address, instruction)) {
+			return Arrival::Broken;
+		}
+		address += length;
+	}
+	return address == target ? Arrival::OnTarget : Arrival::Past;
+}
+
+struct Agreement {
+	u32 streams = 0; // decoded all the way without meeting anything that is not code
+	u32 arrived = 0; // of those, how many had an instruction begin at the target
+};
+
+constexpr uintptr_t AgreementFarthest = 192;
+constexpr uintptr_t AgreementNearest  = 64;
+constexpr u32       AgreementStreams  = 32;
+
+Agreement MeasureAgreement(uintptr_t target, uintptr_t segment_start, uintptr_t segment_end) {
+	Agreement agreement;
+	if (target < segment_start + AgreementNearest) {
+		return agreement;
+	}
+	const uintptr_t first =
+	    target - segment_start > AgreementFarthest ? target - AgreementFarthest : segment_start;
+	const uintptr_t last = target - AgreementNearest;
+	for (uintptr_t start = first; start < last; ++start) {
+		const auto arrival = DecodeUpTo(start, target, segment_end);
+		if (arrival == Arrival::Broken) {
+			continue;
+		}
+		++agreement.streams;
+		agreement.arrived += arrival == Arrival::OnTarget;
+	}
+	return agreement;
+}
+
+bool Agrees(const Agreement& agreement) {
+	return agreement.streams >= AgreementStreams && agreement.arrived == agreement.streams;
+}
+
+// The next few instructions decode as code, and none of them runs across `end`, which is itself
+// the start of an instruction (or the end of the code).
+bool CodeFollows(uintptr_t address, uintptr_t end) {
+	constexpr int           Instructions = 8;
+	ZydisDecodedInstruction instruction;
+	for (int count = 0; count < Instructions && address < end; ++count) {
+		const u8 length = DecodeLength(address, end, &instruction);
+		if (length == 0 || address + length > end || IsUnlikelyInGuestCode(address, instruction)) {
+			return false;
+		}
+		address += length;
+	}
+	return true;
+}
+
+// Every address in [start, end) where the bytes 66/F2 [REX] 0F 78|79 begin.
+void FindBitFieldEncodings(uintptr_t start, uintptr_t end, std::vector<uintptr_t>* found) {
 	const auto* code = reinterpret_cast<const u8*>(start);
 	const auto  size = static_cast<size_t>(end - start);
 	for (size_t i = 1; i + 1 < size; ++i) {
@@ -1614,96 +1724,84 @@ bool MayHoldBitFieldInstruction(uintptr_t start, uintptr_t end) {
 			--prefix;
 		}
 		if (code[prefix] == 0x66 || code[prefix] == 0xf2) {
-			return true;
+			found->push_back(start + prefix);
 		}
 	}
-	return false;
 }
 
-// Instructions a compiler does not put in a game's code. Meeting one means the bytes being decoded
-// are not code, or are not being read from an instruction's first byte.
-bool IsUnlikelyInGuestCode(const ZydisDecodedInstruction& instruction) {
-	if ((instruction.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) != 0 ||
-	    instruction.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) {
-		return true;
-	}
-	switch (instruction.meta.category) {
-		case ZYDIS_CATEGORY_IO:
-		case ZYDIS_CATEGORY_IOSTRINGOP: return true;
-		default: break;
-	}
-	switch (instruction.mnemonic) {
-		case ZYDIS_MNEMONIC_INT:
-		case ZYDIS_MNEMONIC_INT1:
-		case ZYDIS_MNEMONIC_INTO: return true;
-		default: return false;
-	}
-}
+struct UnreachedSweep {
+	PatchModule*                 module;
+	GuestInstructionPatchResult* result;
+	uintptr_t                    segment_start;
+	uintptr_t                    segment_end;
+	std::vector<uintptr_t>       encodings;
 
-void ProtectUnreachedBitFieldInstructions(PatchModule* module, const DecodedFunction& function,
-                                          uintptr_t function_start, uintptr_t function_end,
-                                          GuestInstructionPatchResult& result) {
-	DecodedFunction                         unreached;
-	std::map<uintptr_t, InstructionRewrite> sites;
-
-	const auto sweep = [&](uintptr_t gap_start, uintptr_t gap_end) {
-		if (!MayHoldBitFieldInstruction(gap_start, gap_end)) {
+	// [gap_start, gap_end) holds no instruction the walk reached. `anchored` says an instruction
+	// is known to end at gap_start, so one may begin there.
+	void Sweep(uintptr_t gap_start, uintptr_t gap_end, bool anchored) {
+		constexpr uintptr_t StraightLineReach = 0x4000;
+		if (gap_end <= gap_start) {
 			return;
 		}
-		std::vector<DecodedCodeInstruction> found;
-		for (uintptr_t address = gap_start; address < gap_end;) {
-			auto decoded = DecodeCodeInstruction(address, gap_end);
-			// One byte that is not believable code and nothing in this stretch is touched: a
-			// patch written over bytes that were not an instruction would do the damage this
-			// pass exists to prevent.
-			if (decoded.instruction.length == 0 || IsUnlikelyInGuestCode(decoded.instruction)) {
-				return;
-			}
-			if (IsSupportedBitFieldInstruction(decoded)) {
-				found.push_back(decoded);
-			}
-			address += decoded.instruction.length;
+		encodings.clear();
+		FindBitFieldEncodings(gap_start, gap_end, &encodings);
+		if (encodings.empty()) {
+			return;
 		}
-		for (auto& decoded: found) {
+
+		DecodedFunction                         unreached;
+		std::map<uintptr_t, InstructionRewrite> sites;
+		for (const uintptr_t address: encodings) {
+			auto decoded = DecodeCodeInstruction(address, gap_end);
+			if (decoded.instruction.length == 0 || !IsSupportedBitFieldInstruction(decoded)) {
+				continue;
+			}
+			const bool in_line = anchored && address - gap_start <= StraightLineReach &&
+			                     DecodeUpTo(gap_start, address, gap_end) == Arrival::OnTarget;
+			if ((!in_line && !Agrees(MeasureAgreement(address, segment_start, segment_end))) ||
+			    !CodeFollows(address + decoded.instruction.length, gap_end)) {
+				++result->uncertain_bit_field_count;
+				continue;
+			}
 			// Nothing is known about the stack here: treat every red-zone byte as in use.
 			decoded.red_zone_live.set();
 			const auto replacement = decoded.instruction.mnemonic == ZYDIS_MNEMONIC_EXTRQ
 			                             ? InstructionReplacement::ExtractQ
 			                             : InstructionReplacement::InsertQ;
-			++ReplacementCounts(result, replacement).found;
-			++result.unreached_bit_field_count;
+			++ReplacementCounts(*result, replacement).found;
+			++result->unreached_bit_field_count;
 			sites[decoded.address].replacement = replacement;
 			unreached.instructions.emplace(decoded.address, decoded);
 		}
-	};
-
-	uintptr_t cursor = function_start;
-	for (const auto& [address, decoded]: function.instructions) {
-		if (address < function_start) {
-			continue;
+		if (sites.empty()) {
+			return;
 		}
-		if (address >= function_end) {
-			break;
-		}
-		if (address > cursor) {
-			sweep(cursor, address);
-		}
-		cursor = std::max(cursor, address + decoded.instruction.length);
-	}
-	if (cursor < function_end) {
-		sweep(cursor, function_end);
-	}
-	if (sites.empty()) {
-		return;
+		// With this set, RelocateGuestInstructions replaces a site only when the instruction
+		// alone holds the jump, and records every other site as unsupported without touching it.
+		unreached.has_indirect_branch = true;
+		const auto patched_before     = module->patched.size();
+		RelocateGuestInstructions(module, unreached, sites, *result, 0);
+		result->protected_unreached_bit_field_count += module->patched.size() - patched_before;
 	}
 
-	// With this set, RelocateGuestInstructions replaces a site only when the instruction alone
-	// holds the jump, and records every other site as unsupported without touching it.
-	unreached.has_indirect_branch = true;
-	const auto patched_before     = module->patched.size();
-	RelocateGuestInstructions(module, unreached, sites, result, 0);
-	result.protected_unreached_bit_field_count += module->patched.size() - patched_before;
-}
+	void SweepFunction(const DecodedFunction& function, uintptr_t function_start,
+	                   uintptr_t function_end) {
+		uintptr_t cursor = function_start;
+		for (const auto& [address, decoded]: function.instructions) {
+			if (address < function_start) {
+				continue;
+			}
+			if (address >= function_end) {
+				break;
+			}
+			if (address > cursor) {
+				Sweep(cursor, address, true);
+			}
+			cursor = std::max(cursor, address + decoded.instruction.length);
+		}
+		Sweep(cursor, function_end, true);
+	}
+};
 
 } // namespace
 
@@ -1759,6 +1857,16 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	analyze_red_zone |= emulate_amd;
 #endif
+	const bool     protect_unreached = emulate_amd && !host_features.sse4a;
+	UnreachedSweep unreached {module, &result, segment_addr, segment_end, {}};
+	if (protect_unreached) {
+		std::scoped_lock trap_lock {g_trap_sites_mutex};
+		g_swept_segments.emplace_back(segment_addr, segment_end);
+	}
+	if (protect_unreached && !starts.empty()) {
+		// Code that comes before the first function the module lists.
+		unreached.Sweep(segment_addr, starts.front(), false);
+	}
 	for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
 		const uintptr_t function_start = starts[function_index];
 		const uintptr_t function_end =
@@ -1794,9 +1902,8 @@ GuestInstructionPatchResult PatchGuestInstructions(u64 segment_addr, u64 segment
 			RelocateGuestInstructions(module, function, rewrite_sites, result, tsc_multiplier);
 			TrapUnrelocatedInstructions(*module, function, rewrite_sites, result);
 		}
-		if (emulate_amd && !host_features.sse4a) {
-			ProtectUnreachedBitFieldInstructions(module, function, function_start, function_end,
-			                                     result);
+		if (protect_unreached) {
+			unreached.SweepFunction(function, function_start, function_end);
 		}
 	}
 	const auto trampoline_addr =
@@ -2006,6 +2113,9 @@ void UnregisterGuestInstructionPatchModule(void* module_ptr) {
 	std::scoped_lock lock {g_trap_sites_mutex};
 	for (const auto& [start, end]: g_module_ranges) {
 		if (start == module_addr) {
+			std::erase_if(g_swept_segments, [start = start, end = end](const auto& segment) {
+				return segment.first >= start && segment.first < end;
+			});
 			std::erase_if(g_arranged_trap_sites, [start = start, end = end](u64 site) {
 				return site >= start && site < end;
 			});
@@ -2024,6 +2134,33 @@ bool IsUnprotectedInstructionTrap(uint64_t instruction_addr) {
 		    return instruction_addr >= range.first && instruction_addr < range.second;
 	    });
 	return in_module && !g_arranged_trap_sites.contains(instruction_addr);
+}
+
+std::string DescribeUnprotectedInstructionTrap(uint64_t instruction_addr) {
+	u64 segment_start = 0;
+	u64 segment_end   = 0;
+	{
+		std::scoped_lock lock {g_trap_sites_mutex};
+		for (const auto& [start, end]: g_swept_segments) {
+			if (instruction_addr >= start && instruction_addr < end) {
+				segment_start = start;
+				segment_end   = end;
+			}
+		}
+	}
+	if (segment_end == 0) {
+		return "its module's code was not looked through when it was loaded";
+	}
+	ZydisDecodedInstruction instruction;
+	const u8                length = DecodeLength(instruction_addr, segment_end, &instruction);
+	if (length < NearJumpSize) {
+		return fmt::format("its {} bytes cannot hold a jump", length);
+	}
+	const auto agreement = MeasureAgreement(instruction_addr, segment_start, segment_end);
+	return fmt::format("{} bytes; decoding from before it agreed on it {} times out of {}; code "
+	                   "after it: {}",
+	                   length, agreement.arrived, agreement.streams,
+	                   CodeFollows(instruction_addr + length, segment_end) ? "yes" : "no");
 }
 
 #undef ASSERT

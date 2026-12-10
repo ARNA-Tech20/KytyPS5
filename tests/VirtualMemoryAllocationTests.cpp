@@ -5758,272 +5758,317 @@ void TestPackedBitFieldInsert() {
 // so that no trap happens where a guest red zone is in use. Stretches that do
 // not decode as plain code must be left exactly as they were.
 void TestUnreachedBitFieldPatches() {
-  const char *test = "UnreachedBitFieldPatches";
-  constexpr uint64_t code_size = 0x10000;
-  const auto mapping = Libs::LibKernel::Memory::AllocateProgramMemory(
-      0x90a000000, code_size * 2, Common::VirtualMemory::Mode::ExecuteReadWrite,
-      "unreached_bitfield_test");
-  Check(test, mapping != 0, "failed to allocate unreached bitfield test code");
-  InstructionTestScope restore{mapping, code_size * 2};
-  restore.InstallHandler(test);
-  const bool host_sse4a = Xbyak::util::Cpu().has(Xbyak::util::Cpu::tSSE4a);
-  const Loader::GuestInstructionHostFeatures without_sse4a{.sse4a = false,
-                                                           .rdpid = true,
-                                                           .clwb = true,
-                                                           .clzero = true,
-                                                           .monitorx = true};
-  const Loader::GuestInstructionHostFeatures with_sse4a{.sse4a = true,
-                                                        .rdpid = true,
-                                                        .clwb = true,
-                                                        .clzero = true,
-                                                        .monitorx = true};
-  const auto register_module = [&] {
-    std::memset(reinterpret_cast<void *>(mapping + code_size), 0, code_size);
-    Loader::RegisterGuestInstructionPatchModule(
-        reinterpret_cast<void *>(mapping), code_size,
-        reinterpret_cast<void *>(mapping + code_size), code_size);
-  };
-  using Bytes = std::vector<uint8_t>;
-  using GuestFunction =
-      uint64_t(KYTY_SYSV_ABI *)(uint64_t, uint64_t, uint64_t *, uint64_t);
-  const auto put = [](Bytes &bytes, std::initializer_list<uint8_t> values) {
-    bytes.insert(bytes.end(), values);
-  };
-  // lea rax,[rip+2]; jmp rax: the walk stops here, the code after it is entered
-  // all the same.
-  const std::initializer_list<uint8_t> hidden_jump{0x48, 0x8d, 0x05, 2,   0,
-                                                   0,    0,    0xff, 0xe0};
-  const std::initializer_list<uint8_t> load_xmm1{0x66, 0x48, 0x0f, 0x6e,
-                                                 0xcf}; // movq xmm1,rdi
-  const std::initializer_list<uint8_t> load_xmm2{0x66, 0x48, 0x0f, 0x6e,
-                                                 0xd6}; // movq xmm2,rsi
-  const std::initializer_list<uint8_t> result{0x66, 0x48, 0x0f, 0x7e,
-                                              0xc8, 0xc3}; // movq rax,xmm1; ret
-  const std::initializer_list<uint8_t> extrq_imm{0x66, 0x0f, 0x78, 0xc1, 8, 4};
-  const std::initializer_list<uint8_t> extrq_reg{0x66, 0x0f, 0x79, 0xca};
-  const std::initializer_list<uint8_t> insertq_imm{0xf2, 0x0f, 0x78,
-                                                   0xca, 8,    4};
+	const char*        test      = "UnreachedBitFieldPatches";
+	constexpr uint64_t code_size = 0x10000;
+	const auto         mapping   = Libs::LibKernel::Memory::AllocateProgramMemory(
+        0x90a000000, code_size * 2, Common::VirtualMemory::Mode::ExecuteReadWrite,
+        "unreached_bitfield_test");
+	Check(test, mapping != 0, "failed to allocate unreached bitfield test code");
+	InstructionTestScope restore {mapping, code_size * 2};
+	restore.InstallHandler(test);
+	const bool host_sse4a = Xbyak::util::Cpu().has(Xbyak::util::Cpu::tSSE4a);
+	const Loader::GuestInstructionHostFeatures without_sse4a {
+	    .sse4a = false, .rdpid = true, .clwb = true, .clzero = true, .monitorx = true};
+	const Loader::GuestInstructionHostFeatures with_sse4a {
+	    .sse4a = true, .rdpid = true, .clwb = true, .clzero = true, .monitorx = true};
+	const auto register_module = [&] {
+		std::memset(reinterpret_cast<void*>(mapping + code_size), 0, code_size);
+		Loader::RegisterGuestInstructionPatchModule(reinterpret_cast<void*>(mapping), code_size,
+		                                            reinterpret_cast<void*>(mapping + code_size),
+		                                            code_size);
+	};
+	using Bytes         = std::vector<uint8_t>;
+	using GuestFunction = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t, uint64_t*, uint64_t);
+	const auto put      = [](Bytes& bytes, std::initializer_list<uint8_t> values) {
+        bytes.insert(bytes.end(), values);
+	};
+	// lea rax,[rip+2]; jmp rax: the walk stops here, the code after it is entered
+	// all the same.
+	const std::initializer_list<uint8_t> hidden_jump {0x48, 0x8d, 0x05, 2, 0, 0, 0, 0xff, 0xe0};
+	const std::initializer_list<uint8_t> load_xmm1 {0x66, 0x48, 0x0f, 0x6e, 0xcf}; // movq xmm1,rdi
+	const std::initializer_list<uint8_t> load_xmm2 {0x66, 0x48, 0x0f, 0x6e, 0xd6}; // movq xmm2,rsi
+	const std::initializer_list<uint8_t> result {0x66, 0x48, 0x0f,
+	                                             0x7e, 0xc8, 0xc3}; // movq rax,xmm1; ret
+	const std::initializer_list<uint8_t> extrq_imm {0x66, 0x0f, 0x78, 0xc1, 8, 4};
+	const std::initializer_list<uint8_t> extrq_reg {0x66, 0x0f, 0x79, 0xca};
+	const std::initializer_list<uint8_t> insertq_imm {0xf2, 0x0f, 0x78, 0xca, 8, 4};
 
-  struct Fixture {
-    uintptr_t start = 0;
-    uintptr_t site = 0;
-    Bytes original;
-  };
-  std::vector<uintptr_t> starts;
-  uint64_t cursor = 0;
-  const auto place = [&](const Bytes &bytes, size_t site_offset) {
-    Fixture fixture{mapping + cursor, mapping + cursor + site_offset, bytes};
-    std::memcpy(reinterpret_cast<void *>(fixture.start), bytes.data(),
-                bytes.size());
-    cursor += (bytes.size() + 31) & ~uint64_t{15};
-    starts.push_back(fixture.start);
-    return fixture;
-  };
-  std::memset(reinterpret_cast<void *>(mapping), 0xcc, code_size);
+	struct Fixture {
+		uintptr_t start = 0;
+		uintptr_t site  = 0;
+		Bytes     original;
+	};
+	std::vector<uintptr_t> starts;
+	uint64_t               cursor = 0;
+	const auto             place = [&](const Bytes& bytes, size_t site_offset, bool listed = true) {
+        Fixture fixture {mapping + cursor, mapping + cursor + site_offset, bytes};
+        std::memcpy(reinterpret_cast<void*>(fixture.start), bytes.data(), bytes.size());
+        cursor += (bytes.size() + 31) & ~uint64_t {15};
+        if (listed) {
+            starts.push_back(fixture.start);
+        }
+        return fixture;
+	};
+	std::memset(reinterpret_cast<void*>(mapping), 0xcc, code_size);
 
-  // Immediate EXTRQ behind the hidden jump, with red-zone slots in use on both
-  // sides of it.
-  Bytes code;
-  put(code, hidden_jump);
-  put(code, load_xmm1);
-  put(code, {0x48, 0x89, 0x74, 0x24, 0xf8}); // mov [rsp-8],rsi
-  put(code, {0x48, 0x89, 0x4c, 0x24, 0x80}); // mov [rsp-128],rcx
-  size_t site = code.size();
-  put(code, extrq_imm);
-  put(code, {0x4c, 0x8b, 0x44, 0x24, 0xf8}); // mov r8,[rsp-8]
-  put(code, {0x4c, 0x8b, 0x4c, 0x24, 0x80}); // mov r9,[rsp-128]
-  put(code, {0x4c, 0x89, 0x02});             // mov [rdx],r8
-  put(code, {0x4c, 0x89, 0x4a, 0x08});       // mov [rdx+8],r9
-  put(code, result);
-  const auto extract_fixture = place(code, site);
+	// 56 plain three-byte instructions (mov rax,rcx): enough clean code for decoding to fall
+	// into step.
+	const auto put_filler = [&put](Bytes& bytes) {
+		for (int count = 0; count < 56; ++count) {
+			put(bytes, {0x48, 0x89, 0xc8});
+		}
+	};
 
-  // Immediate INSERTQ behind the hidden jump, with the lowest red-zone slot in
-  // use.
-  code.clear();
-  put(code, hidden_jump);
-  put(code, load_xmm1);
-  put(code, load_xmm2);
-  put(code, {0x48, 0x89, 0x4c, 0x24, 0x80}); // mov [rsp-128],rcx
-  site = code.size();
-  put(code, insertq_imm);
-  put(code, {0x4c, 0x8b, 0x4c, 0x24, 0x80}); // mov r9,[rsp-128]
-  put(code, {0x4c, 0x89, 0x0a});             // mov [rdx],r9
-  put(code, result);
-  const auto insert_fixture = place(code, site);
+	// Code in front of the first function the module lists. Nothing says where its
+	// instructions start, so it is moved on the strength of the code before it alone.
+	Bytes code;
+	put(code, load_xmm1);
+	put_filler(code);
+	size_t site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	const auto unlisted_fixture = place(code, site, false);
 
-  // The four-byte register form cannot hold a jump: it stays, and is counted as
-  // not handled.
-  code.clear();
-  put(code, hidden_jump);
-  put(code, load_xmm1);
-  put(code, load_xmm2);
-  site = code.size();
-  put(code, extrq_reg);
-  put(code, result);
-  const auto register_fixture = place(code, site);
+	// The console's break instruction (int 0x41) earlier in the same stretch, as every
+	// fatal-error path of a game has it. The stretch used to be given up as a whole for it.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, {0x48, 0x85, 0xf6}); // test rsi,rsi
+	put(code, {0x74, 0x02});       // jz over the break
+	put(code, {0xcd, 0x41});       // int 0x41
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	const auto break_fixture = place(code, site);
 
-  // A privileged instruction (HLT) in the same stretch: nothing in the stretch
-  // is touched.
-  code.clear();
-  put(code, hidden_jump);
-  put(code, load_xmm1);
-  put(code, {0xeb, 0x01, 0xf4}); // jmp +1; hlt
-  site = code.size();
-  put(code, extrq_imm);
-  put(code, result);
-  const auto privileged_fixture = place(code, site);
+	// A byte that is no instruction early in the stretch, then plenty of clean code: decoding
+	// from the start of the stretch fails, decoding from the clean code agrees.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, {0xeb, 0x01, 0x06});
+	put_filler(code);
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	const auto agreed_fixture = place(code, site);
 
-  // A byte that is no 64-bit instruction (0x06) in the same stretch: nothing is
-  // touched.
-  code.clear();
-  put(code, hidden_jump);
-  put(code, load_xmm1);
-  put(code, {0xeb, 0x01, 0x06});
-  site = code.size();
-  put(code, extrq_imm);
-  put(code, result);
-  const auto invalid_fixture = place(code, site);
+	// The same bytes in the middle of zero-filled data after a function: not code, not touched.
+	code.clear();
+	put(code, {0x31, 0xc0, 0xc3}); // xor eax,eax; ret
+	code.insert(code.end(), 64, 0);
+	site = code.size();
+	put(code, extrq_imm);
+	code.insert(code.end(), 64, 0);
+	const auto data_fixture = place(code, site);
 
-  // Code after a return, entered directly (as an exception landing pad is).
-  code.clear();
-  put(code, {0x31, 0xc0, 0xc3}); // xor eax,eax; ret
-  const size_t landing_entry = code.size();
-  put(code, load_xmm1);
-  site = code.size();
-  put(code, extrq_imm);
-  put(code, result);
-  const auto landing_fixture = place(code, site);
+	// Immediate EXTRQ behind the hidden jump, with red-zone slots in use on both
+	// sides of it.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, {0x48, 0x89, 0x74, 0x24, 0xf8}); // mov [rsp-8],rsi
+	put(code, {0x48, 0x89, 0x4c, 0x24, 0x80}); // mov [rsp-128],rcx
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, {0x4c, 0x8b, 0x44, 0x24, 0xf8}); // mov r8,[rsp-8]
+	put(code, {0x4c, 0x8b, 0x4c, 0x24, 0x80}); // mov r9,[rsp-128]
+	put(code, {0x4c, 0x89, 0x02});             // mov [rdx],r8
+	put(code, {0x4c, 0x89, 0x4a, 0x08});       // mov [rdx+8],r9
+	put(code, result);
+	const auto extract_fixture = place(code, site);
 
-  // An unreached stretch between two reached ones.
-  code.clear();
-  put(code, {0x48, 0x85, 0xff, 0x74, 0x00}); // test rdi,rdi; jz tail
-  const size_t branch = code.size() - 1;
-  put(code, hidden_jump);
-  put(code, load_xmm1);
-  site = code.size();
-  put(code, extrq_imm);
-  put(code, result);
-  code[branch] = static_cast<uint8_t>(code.size() - (branch + 1));
-  put(code, {0x31, 0xc0, 0xc3}); // tail: xor eax,eax; ret
-  const auto middle_fixture = place(code, site);
+	// Immediate INSERTQ behind the hidden jump, with the lowest red-zone slot in
+	// use.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, load_xmm2);
+	put(code, {0x48, 0x89, 0x4c, 0x24, 0x80}); // mov [rsp-128],rcx
+	site = code.size();
+	put(code, insertq_imm);
+	put(code, {0x4c, 0x8b, 0x4c, 0x24, 0x80}); // mov r9,[rsp-128]
+	put(code, {0x4c, 0x89, 0x0a});             // mov [rdx],r9
+	put(code, result);
+	const auto insert_fixture = place(code, site);
 
-  // extrq xmm8, 8, 4: the seven-byte form with an extended register.
-  code.clear();
-  put(code, hidden_jump);
-  put(code, {0x66, 0x4c, 0x0f, 0x6e, 0xc7}); // movq xmm8,rdi
-  site = code.size();
-  put(code, {0x66, 0x41, 0x0f, 0x78, 0xc0, 8, 4});
-  put(code, {0x66, 0x4c, 0x0f, 0x7e, 0xc0, 0xc3}); // movq rax,xmm8; ret
-  const auto extended_fixture = place(code, site);
+	// The four-byte register form cannot hold a jump: it stays, and is counted as
+	// not handled.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, load_xmm2);
+	site = code.size();
+	put(code, extrq_reg);
+	put(code, result);
+	const auto register_fixture = place(code, site);
 
-  const uint64_t used = cursor;
-  const Bytes before(reinterpret_cast<const uint8_t *>(mapping),
-                     reinterpret_cast<const uint8_t *>(mapping) + used);
-  const auto unchanged = [&](const Fixture &fixture) {
-    return std::memcmp(reinterpret_cast<const void *>(fixture.start),
-                       fixture.original.data(), fixture.original.size()) == 0;
-  };
-  const auto only_site_changed = [&](const Fixture &fixture, size_t length) {
-    const auto *now = reinterpret_cast<const uint8_t *>(fixture.start);
-    const size_t offset = fixture.site - fixture.start;
-    if (now[offset] != 0xe9) {
-      return false;
-    }
-    for (size_t index = 0; index < fixture.original.size(); ++index) {
-      if ((index < offset || index >= offset + length) &&
-          now[index] != fixture.original[index]) {
-        return false;
-      }
-    }
-    return true;
-  };
+	// A privileged instruction (HLT) in the same stretch: nothing in the stretch
+	// is touched.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, {0xeb, 0x01, 0xf4}); // jmp +1; hlt
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	const auto privileged_fixture = place(code, site);
 
-  // A host that runs these instructions itself needs nothing done.
-  register_module();
-  const auto native = Loader::PatchGuestInstructions(mapping, used, starts,
-                                                     false, true, with_sse4a);
-  Check(test,
-        std::memcmp(before.data(), reinterpret_cast<const void *>(mapping),
-                    used) == 0 &&
-            native.unreached_bit_field_count == 0 && native.extrq.found == 0 &&
-            native.insertq.found == 0,
-        "unreached code was changed on a host with SSE4a");
+	// A byte that is no 64-bit instruction (0x06) in the same stretch: nothing is
+	// touched.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	put(code, {0xeb, 0x01, 0x06});
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	const auto invalid_fixture = place(code, site);
 
-  register_module();
-  const auto patched = Loader::PatchGuestInstructions(
-      mapping, used, starts, false, true, without_sse4a);
-  Check(test,
-        patched.extrq.found == 5 && patched.extrq.native == 4 &&
-            patched.extrq.trapped == 0 && patched.insertq.found == 1 &&
-            patched.insertq.native == 0 && patched.insertq.trapped == 1 &&
-            patched.unreached_bit_field_count == 6 &&
-            patched.protected_unreached_bit_field_count == 5,
-        "unreached bitfield instructions were not counted as expected");
-  Check(test,
-        only_site_changed(extract_fixture, 6) &&
-            only_site_changed(insert_fixture, 6) &&
-            only_site_changed(landing_fixture, 6) &&
-            only_site_changed(middle_fixture, 6) &&
-            only_site_changed(extended_fixture, 7),
-        "an unreached bitfield instruction was not replaced in place, or its "
-        "neighbours changed");
-  Check(test,
-        unchanged(register_fixture) && unchanged(privileged_fixture) &&
-            unchanged(invalid_fixture),
-        "a stretch that must be left alone was changed");
+	// Code after a return, entered directly (as an exception landing pad is).
+	code.clear();
+	put(code, {0x31, 0xc0, 0xc3}); // xor eax,eax; ret
+	const size_t landing_entry = code.size();
+	put(code, load_xmm1);
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	const auto landing_fixture = place(code, site);
 
-  const uint64_t value = 0x0123456789abcdefull;
-  const uint64_t source = 0xfedcba9876543210ull;
-  const uint64_t field = (value >> 4) & 0xff;
-  const uint64_t merged =
-      (value & ~(uint64_t{0xff} << 4)) | ((source & 0xff) << 4);
-  const auto call = [](const Fixture &fixture, uint64_t a, uint64_t b,
-                       uint64_t *out, uint64_t d, size_t entry = 0) {
-    return reinterpret_cast<GuestFunction>(fixture.start + entry)(a, b, out, d);
-  };
-  std::array<uint64_t, 2> out{};
-  auto traps = g_instruction_traps;
-  Check(test,
-        call(extract_fixture, value, 0x1111, out.data(), 0x2222) == field &&
-            out[0] == 0x1111 && out[1] == 0x2222 &&
-            g_instruction_traps == traps,
-        "unreached EXTRQ trapped, gave a wrong result or lost the guest red "
-        "zone");
-  out = {};
-  traps = g_instruction_traps;
-  Check(test,
-        call(insert_fixture, value, source, out.data(), 0x3333) == merged &&
-            out[0] == 0x3333 &&
-            g_instruction_traps == traps + (host_sse4a ? 0 : 1),
-        "unreached INSERTQ gave a wrong result or lost the guest red zone");
-  traps = g_instruction_traps;
-  Check(test,
-        call(register_fixture, value, (4u << 8) | 8u, out.data(), 0) == field &&
-            g_instruction_traps == traps + (host_sse4a ? 0 : 1),
-        "four-byte EXTRQ left in place did not run");
-  Check(test,
-        call(privileged_fixture, value, 0, out.data(), 0) == field &&
-            call(invalid_fixture, value, 0, out.data(), 0) == field,
-        "EXTRQ in a stretch left alone did not run");
-  traps = g_instruction_traps;
-  Check(test,
-        call(landing_fixture, value, 0, out.data(), 0, landing_entry) ==
-                field &&
-            call(landing_fixture, value, 0, out.data(), 0) == 0 &&
-            call(middle_fixture, value, 0, out.data(), 0) == field &&
-            call(middle_fixture, 0, 0, out.data(), 0) == 0 &&
-            call(extended_fixture, value, 0, out.data(), 0) == field &&
-            g_instruction_traps == traps,
-        "EXTRQ after a return, between reached code or with xmm8 trapped or "
-        "differs");
-  Check(test,
-        Loader::IsUnprotectedInstructionTrap(register_fixture.site) &&
-            !Loader::IsUnprotectedInstructionTrap(extract_fixture.site +
-                                                  code_size * 4) &&
-            !Loader::IsUnprotectedInstructionTrap(mapping + code_size),
-        "a trap in a module's own code was not told apart from one in a "
-        "trampoline");
-  std::printf("[host]    %-48s ok\n", test);
+	// An unreached stretch between two reached ones.
+	code.clear();
+	put(code, {0x48, 0x85, 0xff, 0x74, 0x00}); // test rdi,rdi; jz tail
+	const size_t branch = code.size() - 1;
+	put(code, hidden_jump);
+	put(code, load_xmm1);
+	site = code.size();
+	put(code, extrq_imm);
+	put(code, result);
+	code[branch] = static_cast<uint8_t>(code.size() - (branch + 1));
+	put(code, {0x31, 0xc0, 0xc3}); // tail: xor eax,eax; ret
+	const auto middle_fixture = place(code, site);
+
+	// extrq xmm8, 8, 4: the seven-byte form with an extended register.
+	code.clear();
+	put(code, hidden_jump);
+	put(code, {0x66, 0x4c, 0x0f, 0x6e, 0xc7}); // movq xmm8,rdi
+	site = code.size();
+	put(code, {0x66, 0x41, 0x0f, 0x78, 0xc0, 8, 4});
+	put(code, {0x66, 0x4c, 0x0f, 0x7e, 0xc0, 0xc3}); // movq rax,xmm8; ret
+	const auto extended_fixture = place(code, site);
+
+	const uint64_t used = cursor;
+	const Bytes    before(reinterpret_cast<const uint8_t*>(mapping),
+	                      reinterpret_cast<const uint8_t*>(mapping) + used);
+	const auto     unchanged = [&](const Fixture& fixture) {
+        return std::memcmp(reinterpret_cast<const void*>(fixture.start), fixture.original.data(),
+		                       fixture.original.size()) == 0;
+	};
+	const auto only_site_changed = [&](const Fixture& fixture, size_t length) {
+		const auto*  now    = reinterpret_cast<const uint8_t*>(fixture.start);
+		const size_t offset = fixture.site - fixture.start;
+		if (now[offset] != 0xe9) {
+			return false;
+		}
+		for (size_t index = 0; index < fixture.original.size(); ++index) {
+			if ((index < offset || index >= offset + length) &&
+			    now[index] != fixture.original[index]) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	// A host that runs these instructions itself needs nothing done.
+	register_module();
+	const auto native =
+	    Loader::PatchGuestInstructions(mapping, used, starts, false, true, with_sse4a);
+	Check(test,
+	      std::memcmp(before.data(), reinterpret_cast<const void*>(mapping), used) == 0 &&
+	          native.unreached_bit_field_count == 0 && native.extrq.found == 0 &&
+	          native.insertq.found == 0,
+	      "unreached code was changed on a host with SSE4a");
+
+	register_module();
+	const auto patched =
+	    Loader::PatchGuestInstructions(mapping, used, starts, false, true, without_sse4a);
+	Check(test,
+	      patched.extrq.found == 8 && patched.extrq.native == 7 && patched.extrq.trapped == 0 &&
+	          patched.insertq.found == 1 && patched.insertq.native == 0 &&
+	          patched.insertq.trapped == 1 && patched.unreached_bit_field_count == 9 &&
+	          patched.protected_unreached_bit_field_count == 8 &&
+	          patched.uncertain_bit_field_count == 3,
+	      "unreached bitfield instructions were not counted as expected");
+	Check(test,
+	      only_site_changed(extract_fixture, 6) && only_site_changed(insert_fixture, 6) &&
+	          only_site_changed(landing_fixture, 6) && only_site_changed(middle_fixture, 6) &&
+	          only_site_changed(extended_fixture, 7) && only_site_changed(unlisted_fixture, 6) &&
+	          only_site_changed(break_fixture, 6) && only_site_changed(agreed_fixture, 6),
+	      "an unreached bitfield instruction was not replaced in place, or its "
+	      "neighbours changed");
+	Check(test,
+	      unchanged(register_fixture) && unchanged(privileged_fixture) &&
+	          unchanged(invalid_fixture) && unchanged(data_fixture),
+	      "a stretch that must be left alone was changed");
+
+	const uint64_t value  = 0x0123456789abcdefull;
+	const uint64_t source = 0xfedcba9876543210ull;
+	const uint64_t field  = (value >> 4) & 0xff;
+	const uint64_t merged = (value & ~(uint64_t {0xff} << 4)) | ((source & 0xff) << 4);
+	const auto call = [](const Fixture& fixture, uint64_t a, uint64_t b, uint64_t* out, uint64_t d,
+	                     size_t entry = 0) {
+		return reinterpret_cast<GuestFunction>(fixture.start + entry)(a, b, out, d);
+	};
+	std::array<uint64_t, 2> out {};
+	auto                    traps = g_instruction_traps;
+	Check(test,
+	      call(extract_fixture, value, 0x1111, out.data(), 0x2222) == field && out[0] == 0x1111 &&
+	          out[1] == 0x2222 && g_instruction_traps == traps,
+	      "unreached EXTRQ trapped, gave a wrong result or lost the guest red "
+	      "zone");
+	out   = {};
+	traps = g_instruction_traps;
+	Check(test,
+	      call(insert_fixture, value, source, out.data(), 0x3333) == merged && out[0] == 0x3333 &&
+	          g_instruction_traps == traps + (host_sse4a ? 0 : 1),
+	      "unreached INSERTQ gave a wrong result or lost the guest red zone");
+	traps = g_instruction_traps;
+	Check(test,
+	      call(register_fixture, value, (4u << 8) | 8u, out.data(), 0) == field &&
+	          g_instruction_traps == traps + (host_sse4a ? 0 : 1),
+	      "four-byte EXTRQ left in place did not run");
+	Check(test,
+	      call(privileged_fixture, value, 0, out.data(), 0) == field &&
+	          call(invalid_fixture, value, 0, out.data(), 0) == field,
+	      "EXTRQ in a stretch left alone did not run");
+	traps = g_instruction_traps;
+	Check(test,
+	      call(landing_fixture, value, 0, out.data(), 0, landing_entry) == field &&
+	          call(landing_fixture, value, 0, out.data(), 0) == 0 &&
+	          call(middle_fixture, value, 0, out.data(), 0) == field &&
+	          call(middle_fixture, 0, 0, out.data(), 0) == 0 &&
+	          call(extended_fixture, value, 0, out.data(), 0) == field &&
+	          call(unlisted_fixture, value, 0, out.data(), 0) == field &&
+	          call(break_fixture, value, 0, out.data(), 0) == field &&
+	          call(agreed_fixture, value, 0, out.data(), 0) == field &&
+	          g_instruction_traps == traps,
+	      "EXTRQ after a return, between reached code, after a break, before the listed "
+	      "functions or with xmm8 trapped or differs");
+	Check(test,
+	      Loader::DescribeUnprotectedInstructionTrap(register_fixture.site).find("4 bytes") !=
+	              std::string::npos &&
+	          Loader::DescribeUnprotectedInstructionTrap(privileged_fixture.site).find("6 bytes") !=
+	              std::string::npos &&
+	          !Loader::DescribeUnprotectedInstructionTrap(mapping + code_size * 4).empty(),
+	      "a trap that was not prevented is not explained");
+	Check(test,
+	      Loader::IsUnprotectedInstructionTrap(register_fixture.site) &&
+	          !Loader::IsUnprotectedInstructionTrap(extract_fixture.site + code_size * 4) &&
+	          !Loader::IsUnprotectedInstructionTrap(mapping + code_size),
+	      "a trap in a module's own code was not told apart from one in a "
+	      "trampoline");
+	std::printf("[host]    %-48s ok\n", test);
 }
 
 void TestCpuExtensionPatches() {

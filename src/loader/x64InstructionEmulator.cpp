@@ -856,11 +856,11 @@ static void NoteUnprotectedTrap(uint64_t rip) {
 			Log::WriteToConsoleAndLog(
 			    fmt::format("AMD CPU compatibility: unprotected trap at 0x{:x} ({}), trap number {}"
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-			                "; the 128 bytes below the stack pointer were overwritten\n",
-#else
-			                "\n",
+			                "; the 128 bytes below the stack pointer were overwritten"
 #endif
-			                rip, decoded ? text.text : "?", count));
+			                "; not moved at load: {}\n",
+			                rip, decoded ? text.text : "?", count,
+			                Loader::DescribeUnprotectedInstructionTrap(rip)));
 			return;
 		}
 		if (seen == rip) { // another thread recorded this place first

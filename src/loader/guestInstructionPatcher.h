@@ -7,6 +7,7 @@
 #include "common/common.h"
 
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Loader {
@@ -51,6 +52,9 @@ struct GuestInstructionPatchResult {
 	// many of them were moved to a trampoline. The rest still trap where they stand.
 	uint64_t               unreached_bit_field_count           = 0;
 	uint64_t               protected_unreached_bit_field_count = 0;
+	// Places whose bytes read as EXTRQ/INSERTQ but where there was not enough evidence that an
+	// instruction starts there. They were not touched and are not counted above.
+	uint64_t               uncertain_bit_field_count = 0;
 	InstructionPatchCounts reciprocal_sqrt;
 	InstructionPatchCounts extrq;
 	InstructionPatchCounts insertq;
@@ -68,6 +72,8 @@ void UnregisterGuestInstructionPatchModule(void* module_ptr);
 // ArnaSX: true when an instruction that trapped at this address is one the patcher left in a
 // module's own code. On Windows such a trap overwrites the guest red zone of the function it is in.
 bool IsUnprotectedInstructionTrap(uint64_t instruction_addr);
+// Why such an instruction was not moved out of the way when its module was loaded, for the log.
+std::string DescribeUnprotectedInstructionTrap(uint64_t instruction_addr);
 
 // Apply enabled instruction fixes using native trampolines or safe trap fallbacks. A nonzero
 // tsc_multiplier rewrites RDTSC/RDTSCP to return host TSC * tsc_multiplier >> 32.

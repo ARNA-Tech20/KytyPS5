@@ -799,6 +799,34 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				}
 			}
 		}
+		// The memory that values further up the stack point at: the objects the calling
+		// functions were working on. Modules and the stack itself are left out.
+		if (IsReadableRange(info->rsp, 160 * sizeof(uint64_t))) {
+			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+			uint64_t    shown[24] {};
+			int         count = 0;
+			std::printf("memory the stack points at:\n");
+			for (int i = 0; i < 160 && count < 24; i++) {
+				const uint64_t value = stack[i] & ~uint64_t {7};
+				const bool     near_stack =
+				    value + 0x100000 > info->rsp && value < info->rsp + 0x100000;
+				if (value < 0x10000 || near_stack || FindModuleNote(value) != nullptr ||
+				    std::find(shown, shown + count, value) != shown + count ||
+				    !IsReadableRange(value, 4 * sizeof(uint64_t))) {
+					continue;
+				}
+				shown[count++]     = value;
+				const auto* memory = reinterpret_cast<const uint64_t*>(value);
+				std::printf(" [rsp+0x%03x] %016" PRIx64 ": %016" PRIx64 " %016" PRIx64
+				            " %016" PRIx64 " %016" PRIx64 "\n",
+				            i * 8, stack[i], memory[0], memory[1], memory[2], memory[3]);
+			}
+			std::printf("stack further up (rsp+0x100 .. rsp+0x500):");
+			for (int i = 32; i < 160; i++) {
+				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
+			}
+			std::printf("\n");
+		}
 		std::printf("instruction traps the loader had not prepared for: %" PRIu64 "\n",
 		            Loader::X64InstructionEmulator::UnprotectedTrapCount());
 		std::fflush(stdout);
@@ -1953,6 +1981,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		GuestInstructionPatchResult totals {};
 		uint64_t                    unreached_found     = 0;
 		uint64_t                    unreached_protected = 0;
+		uint64_t                    unreached_uncertain = 0;
 		for (const auto& [segment_addr, segment_size]: executable_segments) {
 			const auto result = PatchGuestInstructions(
 			    segment_addr, segment_size, function_starts, protect_memory_faults, emulate_amd,
@@ -1967,6 +1996,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			totals.rdtsc += result.rdtsc;
 			unreached_found += result.unreached_bit_field_count;
 			unreached_protected += result.protected_unreached_bit_field_count;
+			unreached_uncertain += result.uncertain_bit_field_count;
 			if (protect_memory_faults) {
 				LOGF("Windows guest red-zone patching: %s, functions=%" PRIu64 ", red_zone=%" PRIu64
 				     ", memory=%" PRIu64 ", patched=%" PRIu64 ", short=%" PRIu64 ", stack=%" PRIu64
@@ -2008,13 +2038,13 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			                                         : "patched";
 			Log::WriteToConsoleAndLog(
 			    fmt::format("AMD CPU compatibility: {} {} ({})\n", module_name, status, details));
-			if (unreached_found != 0) {
+			if (unreached_found != 0 || unreached_uncertain != 0) {
 				Log::WriteToConsoleAndLog(fmt::format(
-				    "AMD CPU compatibility: {} has {} EXTRQ/INSERTQ in code that is only entered "
-				    "through jump tables or exception handlers; {} moved out of the way, {} left "
-				    "in place\n",
+				    "AMD CPU compatibility: {} has {} EXTRQ/INSERTQ in code the loader's walk "
+				    "did not reach; {} moved out of the way, {} left in place; {} more places "
+				    "with the same bytes were not certain enough to touch\n",
 				    module_name, unreached_found, unreached_protected,
-				    unreached_found - unreached_protected));
+				    unreached_found - unreached_protected, unreached_uncertain));
 			}
 		}
 	}
