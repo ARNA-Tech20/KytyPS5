@@ -1,10 +1,10 @@
-#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
-
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "kytyGitVersion.h"
 
@@ -13,8 +13,8 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
-#include <string_view>
 #include <string>
+#include <string_view>
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -100,7 +100,8 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task,
+	       task_handle] = stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -261,7 +262,18 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				m_program_cache.erase(program);
 				return false;
 			}
-			module.module = CompileSPV(spirv, m_graphics.device);
+			if (module.mesh_task == MeshTask::Guest) {
+				// ArnaSX: each stage of a split geometry shader from its own module.
+				const auto mesh = ShaderRecompiler::Spirv::MeshStageModule(spirv);
+				const auto task = ShaderRecompiler::Spirv::TaskStageModule(spirv);
+				if (mesh.empty() || task.empty()) {
+					return false;
+				}
+				module.module      = CompileSPV(mesh, m_graphics.device);
+				module.task_module = CompileSPV(task, m_graphics.device);
+			} else {
+				module.module = CompileSPV(spirv, m_graphics.device);
+			}
 			program->second.modules.push_back(std::move(module));
 			break;
 		}

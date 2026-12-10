@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <span>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -41,6 +42,14 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
                                   IR::PushData::Window push_data       = {},
                                   const Profile&       profile         = DefaultProfile,
                                   bool                 emit_debug_info = false);
+
+// ArnaSX: a split geometry shader's stages as modules of their own. Built-in decorations apply
+// across a module, so a driver compiling one stage must not see the other's: the task stage has
+// no mesh entry point and no Output variable, the mesh stage no task entry point. Empty if the
+// module has no such entry point.
+std::vector<uint32_t> TaskStageModule(std::span<const uint32_t> spirv);
+// The mesh stage of a split geometry shader: the module without main_task.
+std::vector<uint32_t> MeshStageModule(std::span<const uint32_t> spirv);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
 

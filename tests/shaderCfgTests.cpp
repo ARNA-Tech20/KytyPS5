@@ -8002,6 +8002,33 @@ void TestMeshTaskSplit() {
         const auto source = DisassembleSpirvBinary(result.spirv);
         Check(source.find("OpSetMeshOutputsEXT") != std::string::npos,
               "main lost its output allocation");
+        // The task stage is compiled from a module without any mesh output: one driver crashed
+        // reading Layer's primitive indices while compiling main_task.
+        const auto task = ShaderRecompiler::Spirv::TaskStageModule(result.spirv);
+        CheckSpirvBinaryValidates(task);
+        const auto task_parsed = ParseSpirvEntryPoints(task);
+        Check(task_parsed.entries.size() == 1 && task_parsed.entries[0].model == 5364u &&
+                  task_parsed.emit_mesh_tasks == 1 &&
+                  task_parsed.calls.contains(task_parsed.entries[0].function),
+              "the task module must keep main_task and its guest call only");
+        for (const auto storage : task_parsed.storage) {
+          Check(storage != 3u + 1u, "the task module still declares a mesh output");
+        }
+        const auto task_source = DisassembleSpirvBinary(task);
+        Check(task_source.find("OpSetMeshOutputsEXT") == std::string::npos &&
+                  task_source.find("BuiltIn Layer") == std::string::npos &&
+                  task_source.find("PrimitiveTriangleIndicesEXT") == std::string::npos &&
+                  task_source.find("BuiltIn Position") == std::string::npos,
+              "the task module still names a mesh output");
+        Check(source.find("BuiltIn Layer") != std::string::npos,
+              "the test shader must export Layer, the output that crashed a driver");
+        const auto mesh_only = ShaderRecompiler::Spirv::MeshStageModule(result.spirv);
+        CheckSpirvBinaryValidates(mesh_only);
+        const auto mesh_parsed = ParseSpirvEntryPoints(mesh_only);
+        Check(mesh_parsed.entries.size() == 1 && mesh_parsed.entries[0].model == 5365u &&
+                  mesh_parsed.emit_mesh_tasks == 0 &&
+                  !mesh_parsed.calls.contains(mesh_parsed.entries[0].function),
+              "the mesh module must keep only main, which replays the payload");
       }
     }
   }

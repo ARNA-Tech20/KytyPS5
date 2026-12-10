@@ -64,4 +64,87 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	return state.builder.Build();
 }
 
+namespace {
+
+// A copy of the module without the entry point of `model`, its function, its execution modes and
+// names, and, with drop_outputs, every Output variable with its names and decorations. Empty if
+// the module has no such entry point.
+std::vector<uint32_t> WithoutEntryPoint(std::span<const uint32_t> spirv, uint32_t model,
+                                        bool drop_outputs) {
+	constexpr uint32_t OpName            = 5;
+	constexpr uint32_t OpEntryPoint      = 15;
+	constexpr uint32_t OpExecutionMode   = 16;
+	constexpr uint32_t OpFunction        = 54;
+	constexpr uint32_t OpFunctionEnd     = 56;
+	constexpr uint32_t OpVariable        = 59;
+	constexpr uint32_t OpDecorate        = 71;
+	constexpr uint32_t OpExecutionModeId = 331;
+	constexpr uint32_t OpDecorateId      = 332;
+	constexpr uint32_t OpDecorateString  = 5632;
+	constexpr uint32_t StorageOutput     = 3;
+	if (spirv.size() < 5 || spirv[0] != 0x07230203u) {
+		return {};
+	}
+	const auto        words = [&](size_t offset) { return spirv[offset] >> 16u; };
+	const auto        op    = [&](size_t offset) { return spirv[offset] & 0xffffu; };
+	std::vector<bool> dropped(spirv[3], false);
+	uint32_t          function = 0;
+	for (size_t offset = 5; offset < spirv.size(); offset += words(offset)) {
+		if (words(offset) == 0 || offset + words(offset) > spirv.size()) {
+			return {};
+		}
+		if (op(offset) == OpEntryPoint && spirv[offset + 1] == model) {
+			function = spirv[offset + 2];
+		} else if (drop_outputs && op(offset) == OpVariable && spirv[offset + 3] == StorageOutput &&
+		           spirv[offset + 2] < dropped.size()) {
+			dropped[spirv[offset + 2]] = true;
+		}
+	}
+	if (function == 0 || function >= dropped.size()) {
+		return {};
+	}
+	dropped[function] = true;
+	std::vector<uint32_t> result(spirv.begin(), spirv.begin() + 5);
+	result.reserve(spirv.size());
+	bool in_function = false;
+	for (size_t offset = 5; offset < spirv.size(); offset += words(offset)) {
+		const auto code   = op(offset);
+		const auto target = words(offset) > 1u ? spirv[offset + 1] : 0u;
+		bool       keep   = !in_function;
+		switch (code) {
+			case OpEntryPoint: keep = target != model; break;
+			case OpExecutionMode:
+			case OpExecutionModeId:
+			case OpName:
+			case OpDecorate:
+			case OpDecorateId:
+			case OpDecorateString: keep = target >= dropped.size() || !dropped[target]; break;
+			case OpVariable: keep = !dropped[spirv[offset + 2]]; break;
+			case OpFunction:
+				in_function = spirv[offset + 2] == function;
+				keep        = !in_function;
+				break;
+			default: break;
+		}
+		if (keep) {
+			result.insert(result.end(), spirv.begin() + static_cast<ptrdiff_t>(offset),
+			              spirv.begin() + static_cast<ptrdiff_t>(offset + words(offset)));
+		}
+		if (code == OpFunctionEnd) {
+			in_function = false;
+		}
+	}
+	return result;
+}
+
+} // namespace
+
+std::vector<uint32_t> TaskStageModule(std::span<const uint32_t> spirv) {
+	return WithoutEntryPoint(spirv, spv::ExecutionModelMeshEXT, true);
+}
+
+std::vector<uint32_t> MeshStageModule(std::span<const uint32_t> spirv) {
+	return WithoutEntryPoint(spirv, spv::ExecutionModelTaskEXT, false);
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

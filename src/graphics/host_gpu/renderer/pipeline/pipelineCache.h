@@ -130,6 +130,8 @@ struct ShaderModule {
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
 	MeshTask                                     mesh_task = MeshTask::None;
+	// ArnaSX: MeshTask::Guest's task stage, built without the mesh outputs (TaskStageModule).
+	vk::ShaderModule task_module = nullptr;
 };
 
 // A draw's depth target and its first color_count color targets.

@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
@@ -344,10 +345,17 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	RememberBuiltShader(stage, key.hash, id);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	OverrideShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
-	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	// ArnaSX: a split geometry shader's mesh stage is the module without main_task.
+	const bool split_mesh =
+	    key.stage == ShaderType::Mesh && HasEntryPoint(result.spirv, "main_task");
+	const auto mesh_stage = split_mesh ? ShaderRecompiler::Spirv::MeshStageModule(result.spirv)
+	                                   : std::vector<uint32_t> {};
+	EXIT_IF(split_mesh && mesh_stage.empty());
+	const std::vector<uint32_t>& stage_spirv = split_mesh ? mesh_stage : result.spirv;
+	ValidateShaderSpirv(stage, key.hash, stage_spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
-	    .module         = CompileSPV(result.spirv, m_graphics.device),
+	    .module         = CompileSPV(stage_spirv, m_graphics.device),
 	    .info           = std::move(info),
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
@@ -368,9 +376,16 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
 	} else if (key.stage == ShaderType::Mesh) {
 		module.mesh_task =
-		    HasEntryPoint(result.spirv, "main_task")
+		    split_mesh
 		        ? MeshTask::Guest
 		        : (options.input_info.vertex->indirect_draw ? MeshTask::Indirect : MeshTask::None);
+		if (module.mesh_task == MeshTask::Guest) {
+			const auto task = ShaderRecompiler::Spirv::TaskStageModule(result.spirv);
+			EXIT_IF(task.empty());
+			DumpShader(task, fmt::format("TS_{:016x}_{:016x}.spv", key.hash, id));
+			ValidateShaderSpirv("TS", key.hash, task, profile.maintenance8);
+			module.task_module = CompileSPV(task, m_graphics.device);
+		}
 		if (options.input_info.vertex->mesh.task_split) {
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "Geometry shader 0x{:016x}: {}\n", key.hash,
@@ -518,6 +533,7 @@ PipelineCache::~PipelineCache() {
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
+			m_graphics.device.destroyShaderModule(module.task_module, nullptr);
 		}
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);

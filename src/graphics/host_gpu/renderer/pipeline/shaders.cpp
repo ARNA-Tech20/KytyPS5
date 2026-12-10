@@ -214,11 +214,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
-	// ArnaSX: a split geometry shader's own module has the task entry point (main_task).
+	// ArnaSX: a split geometry shader's task stage is a module of its own (TaskStageModule).
 	const bool guest_task  = vertex.mesh_task == MeshTask::Guest;
 	const auto task_module = vertex.mesh_task == MeshTask::Indirect
 	                             ? CompileSPV(GPU_MESH_INDIRECT_SPV, graphics.device)
-	                         : guest_task ? vertex.module
+	                         : guest_task ? vertex.task_module
 	                                      : vk::ShaderModule {};
 
 	if (rect_list) {
