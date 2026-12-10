@@ -29,13 +29,16 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <ranges>
 #include <span>
-#include <unordered_set>
 #include <spirv-tools/libspirv.hpp>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -131,6 +134,34 @@ void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 		return;
 	}
 	file.Write(words.data(), words.size_bytes());
+}
+
+// ArnaSX: a file in _ShaderOverride named like a dumped module replaces that module. With it a
+// shader a driver cannot run is narrowed down by trying edited copies, without a new build for
+// each. Nothing happens unless the folder exists; run without --shader-cache.
+void OverrideShader(std::vector<uint32_t>& words, const std::string& name) {
+	static const bool present = [] {
+		std::error_code error;
+		return std::filesystem::is_directory("_ShaderOverride", error);
+	}();
+	if (!present) {
+		return;
+	}
+	std::ifstream file(std::filesystem::path("_ShaderOverride") / name, std::ios::binary);
+	if (!file) {
+		return;
+	}
+	const std::vector<char> bytes((std::istreambuf_iterator<char>(file)),
+	                              std::istreambuf_iterator<char>());
+	if (bytes.empty() || bytes.size() % sizeof(uint32_t) != 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Shader override: {} is not SPIR-V, ignored\n", name));
+		return;
+	}
+	words.resize(bytes.size() / sizeof(uint32_t));
+	std::memcpy(words.data(), bytes.data(), bytes.size());
+	Log::WriteToConsoleAndLog(
+	    fmt::format("Shader override: {} replaced ({} bytes)\n", name, bytes.size()));
 }
 
 void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
@@ -266,6 +297,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	RememberBuiltShader(stage, key.hash, id);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	OverrideShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
