@@ -837,6 +837,14 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
 	}
+	// ArnaSX: with --geometry-task a geometry shader runs only once its guest code moved to the
+	// task stage. The ones that stay whole (Layer writes, no room for the payload) are skipped,
+	// as --basic-gpu-features skips them all: compiling them lost the device or crashed the driver.
+	if (state.vertex_info[0].logical_stage == ShaderType::Mesh &&
+	    Config::GeometryTaskSplitEnabled() &&
+	    state.vertex_info[0].stage.module->mesh_task != MeshTask::Guest) {
+		return false;
+	}
 	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
 	// writes would remain (PPSA02110 ends mip reductions with a 0x0 pass past the last level).
 	const auto& vp = buffer.GetRegisters().GetScreenViewport();

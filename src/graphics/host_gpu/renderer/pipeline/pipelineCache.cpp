@@ -391,7 +391,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 			    "Geometry shader 0x{:016x}: {}\n", key.hash,
 			    module.mesh_task == MeshTask::Guest
 			        ? "guest code runs in the task stage"
-			        : "stays in the mesh stage; the host has no room for its task payload"));
+			        : "skipped; it writes Layer, or the host has no room for its task payload"));
 		}
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.

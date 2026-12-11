@@ -64,8 +64,10 @@ void DefineMeshSplit(EmitterState& state) {
 	for (size_t i = 0; i < state.outputs.size(); i++) {
 		const auto kind = state.outputs[i].kind;
 		if (kind == IR::StageOutputKind::Layer) {
-			layer = true;
-			continue;
+			// ArnaSX: the AMD driver crashes (null read) compiling a geometry shader that writes
+			// Layer, in both stages, whatever the declaration order. Such a shader stays whole,
+			// and --geometry-task skips its draws (PrepareDrawRenderState).
+			return;
 		}
 		const auto components =
 		    kind == IR::StageOutputKind::Position || kind == IR::StageOutputKind::Parameter ? 4u
@@ -118,8 +120,7 @@ void DefineMeshSplit(EmitterState& state) {
 void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
                        uint32_t cull_distance_count) {
 	const auto& mesh = state.input_info.vertex->mesh;
-	// ArnaSX: the primitive indices come first among the outputs. The AMD driver crashed (null
-	// read) on a Layer output declared before them: per-primitive outputs look them up.
+	// ArnaSX: the primitive indices come first among the outputs, as GLSL compilers emit them.
 	state.mesh_primitives =
 	    MeshArray(state, spv::StorageClassOutput, MeshPrimitiveType(state), mesh.max_primitives);
 	state.interface_variables.push_back(state.mesh_primitives);

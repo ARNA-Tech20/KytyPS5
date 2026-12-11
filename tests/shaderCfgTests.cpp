@@ -7964,6 +7964,12 @@ void TestMeshTaskSplit() {
   options.stage = ShaderType::Mesh;
   options.input_info.vertex = &input;
   options.user_data = user_data;
+  // The same shader without its Layer export.
+  std::vector<uint32_t> no_layer(std::begin(code), std::end(code));
+  const auto layer_export = std::ranges::find(no_layer, EncodeExp0(0x0d, 0x4, false));
+  Check(layer_export != no_layer.end(), "the test shader lost its Layer export");
+  no_layer.erase(layer_export, layer_export + 2);
+  for (const bool layer : {false, true})
   for (const uint32_t subgroup_size : {64u, 32u}) {
     for (const bool fits : {true, false}) {
       for (const bool object_id : {false, true}) {
@@ -7971,8 +7977,13 @@ void TestMeshTaskSplit() {
         mesh.output_primitive_id = object_id;
         options.profile = fits ? &room : &no_room;
         const auto result =
-            RecompileForTest(code, options, {.begin = PushData::MeshDrawDwordCount});
+            RecompileForTest(layer ? std::span<const uint32_t>(code)
+                                   : std::span<const uint32_t>(no_layer),
+                             options, {.begin = PushData::MeshDrawDwordCount});
         CheckSpirvBinaryValidates(result.spirv);
+        Check(layer == (DisassembleSpirvBinary(result.spirv).find("BuiltIn Layer") !=
+                        std::string::npos),
+              "the test shader writes Layer exactly when it exports it");
         const auto parsed = ParseSpirvEntryPoints(result.spirv);
         const auto mesh_entry = std::ranges::find_if(parsed.entries, [](const auto &entry) {
           return entry.model == 5365u; // MeshEXT
@@ -7981,15 +7992,16 @@ void TestMeshTaskSplit() {
           return entry.model == 5364u; // TaskEXT
         });
         Check(mesh_entry != parsed.entries.end(), "split geometry shader lost its mesh entry");
-        // One driver read through a null pointer for a Layer output declared before the
-        // primitive indices.
+        // Primitive indices first among the outputs, as GLSL compilers emit them.
         Check(!parsed.outputs.empty() && parsed.outputs.front() == parsed.primitive_indices &&
                   parsed.outputs.size() > 1,
               "a geometry shader must declare its primitive indices before its other outputs");
-        if (!fits) {
+        // A shader that writes Layer stays whole: the AMD driver crashed compiling it split.
+        if (!fits || layer) {
           Check(task_entry == parsed.entries.end() && parsed.emit_mesh_tasks == 0 &&
                     parsed.calls.contains(mesh_entry->function),
-                "a geometry shader without room for its payload must stay in the mesh stage");
+                "a geometry shader without room for its payload, or one that writes Layer,"
+                " must stay whole");
           continue;
         }
         Check(task_entry != parsed.entries.end() && parsed.entries.size() == 2 &&
@@ -8035,8 +8047,7 @@ void TestMeshTaskSplit() {
                   task_source.find("PrimitiveTriangleIndicesEXT") == std::string::npos &&
                   task_source.find("BuiltIn Position") == std::string::npos,
               "the task module still names a mesh output");
-        Check(source.find("BuiltIn Layer") != std::string::npos,
-              "the test shader must export Layer, the output that crashed a driver");
+
         const auto mesh_only = ShaderRecompiler::Spirv::MeshStageModule(result.spirv);
         CheckSpirvBinaryValidates(mesh_only);
         const auto mesh_parsed = ParseSpirvEntryPoints(mesh_only);
