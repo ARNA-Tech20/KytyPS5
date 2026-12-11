@@ -7856,6 +7856,8 @@ struct SpirvEntryPoints {
   std::map<uint32_t, std::vector<uint32_t>> calls;     // function -> callees
   std::map<uint32_t, std::vector<uint32_t>> modes;     // function -> execution modes
   uint32_t emit_mesh_tasks = 0;
+  std::vector<uint32_t> outputs;                        // Output variables in declaration order
+  uint32_t primitive_indices = 0;                       // the Primitive*IndicesEXT variable
 };
 
 SpirvEntryPoints ParseSpirvEntryPoints(const std::vector<uint32_t> &binary) {
@@ -7886,6 +7888,14 @@ SpirvEntryPoints ParseSpirvEntryPoints(const std::vector<uint32_t> &binary) {
       break;
     case 59u: // OpVariable
       result.storage[binary[i + 2]] = binary[i + 3] + 1u;
+      if (binary[i + 3] == 3u) {
+        result.outputs.push_back(binary[i + 2]);
+      }
+      break;
+    case 71u: // OpDecorate BuiltIn Primitive{Point,Line,Triangle}IndicesEXT
+      if (count >= 4 && binary[i + 2] == 11u && binary[i + 3] >= 5294u && binary[i + 3] <= 5296u) {
+        result.primitive_indices = binary[i + 1];
+      }
       break;
     case 54u: // OpFunction
       function = binary[i + 2];
@@ -7971,6 +7981,11 @@ void TestMeshTaskSplit() {
           return entry.model == 5364u; // TaskEXT
         });
         Check(mesh_entry != parsed.entries.end(), "split geometry shader lost its mesh entry");
+        // One driver read through a null pointer for a Layer output declared before the
+        // primitive indices.
+        Check(!parsed.outputs.empty() && parsed.outputs.front() == parsed.primitive_indices &&
+                  parsed.outputs.size() > 1,
+              "a geometry shader must declare its primitive indices before its other outputs");
         if (!fits) {
           Check(task_entry == parsed.entries.end() && parsed.emit_mesh_tasks == 0 &&
                     parsed.calls.contains(mesh_entry->function),
@@ -8025,6 +8040,9 @@ void TestMeshTaskSplit() {
         const auto mesh_only = ShaderRecompiler::Spirv::MeshStageModule(result.spirv);
         CheckSpirvBinaryValidates(mesh_only);
         const auto mesh_parsed = ParseSpirvEntryPoints(mesh_only);
+        Check(!mesh_parsed.outputs.empty() &&
+                  mesh_parsed.outputs.front() == mesh_parsed.primitive_indices,
+              "the mesh module must declare the primitive indices before its other outputs");
         Check(mesh_parsed.entries.size() == 1 && mesh_parsed.entries[0].model == 5365u &&
                   mesh_parsed.emit_mesh_tasks == 0 &&
                   !mesh_parsed.calls.contains(mesh_parsed.entries[0].function),

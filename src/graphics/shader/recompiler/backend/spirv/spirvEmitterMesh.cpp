@@ -118,6 +118,16 @@ void DefineMeshSplit(EmitterState& state) {
 void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
                        uint32_t cull_distance_count) {
 	const auto& mesh = state.input_info.vertex->mesh;
+	// ArnaSX: the primitive indices come first among the outputs. The AMD driver crashed (null
+	// read) on a Layer output declared before them: per-primitive outputs look them up.
+	state.mesh_primitives =
+	    MeshArray(state, spv::StorageClassOutput, MeshPrimitiveType(state), mesh.max_primitives);
+	state.interface_variables.push_back(state.mesh_primitives);
+	constexpr spv::BuiltIn indices[] = {spv::BuiltInPrimitivePointIndicesEXT,
+	                                    spv::BuiltInPrimitiveLineIndicesEXT,
+	                                    spv::BuiltInPrimitiveTriangleIndicesEXT};
+	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_primitives, spv::DecorationBuiltIn,
+	                            indices[mesh.output_primitive_size - 1u]);
 	for (auto& output: state.outputs) {
 		const auto type = MeshOutputType(state, output.kind);
 		const bool clip = output.kind == IR::StageOutputKind::ClipDistance;
@@ -159,8 +169,6 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 	state.mesh_allocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
 	state.mesh_primitive_data[0] =
 	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
-	state.mesh_primitives = MeshArray(state, spv::StorageClassOutput, MeshPrimitiveType(state),
-	                                  mesh.max_primitives);
 	const auto per_primitive = [&](uint32_t type, spv::BuiltIn builtin) {
 		const auto variable = MeshArray(state, spv::StorageClassOutput, type, mesh.max_primitives);
 		state.interface_variables.push_back(variable);
@@ -174,12 +182,6 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 		state.mesh_primitive_id = per_primitive(TypeI32(state), spv::BuiltInPrimitiveId);
 	}
-	state.interface_variables.push_back(state.mesh_primitives);
-	constexpr spv::BuiltIn indices[] = {spv::BuiltInPrimitivePointIndicesEXT,
-	                                    spv::BuiltInPrimitiveLineIndicesEXT,
-	                                    spv::BuiltInPrimitiveTriangleIndicesEXT};
-	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_primitives, spv::DecorationBuiltIn,
-	                            indices[mesh.output_primitive_size - 1u]);
 	// ArnaSX: an indirect draw's task shader already owns the payload.
 	if (mesh.task_split && !state.input_info.vertex->indirect_draw) {
 		DefineMeshSplit(state);
