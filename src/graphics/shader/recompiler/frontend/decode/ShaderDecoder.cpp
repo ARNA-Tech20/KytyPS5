@@ -107,6 +107,7 @@ std::string ImageSampleFlagsToString(uint32_t flags) {
 	AppendFlag(&text, &first, flags, ImageSampleFlagLevelZero, "level_zero");
 	AppendFlag(&text, &first, flags, ImageSampleFlagLodClamp, "lod_clamp");
 	AppendFlag(&text, &first, flags, ImageSampleFlagA16, "a16");
+	AppendFlag(&text, &first, flags, ImageSampleFlagG16, "g16");
 	AppendFlag(&text, &first, flags, ImageSampleFlagCd, "cd");
 	AppendFlag(&text, &first, flags, ImageSampleFlagGatherHorizontal, "gather_horizontal");
 	AppendFlag(&text, &first, flags, ImageSampleFlagAdjust, "adjust");
@@ -606,6 +607,14 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::TBUFFER_STORE_FORMAT_XY:
 		case Opcode::TBUFFER_STORE_FORMAT_XYZ:
 		case Opcode::TBUFFER_STORE_FORMAT_XYZW:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_X:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XY:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_X:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_XY:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_XYZ:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
 		case Opcode::BUFFER_ATOMIC_SWAP:
 		case Opcode::BUFFER_ATOMIC_CMPSWAP:
 		case Opcode::BUFFER_ATOMIC_SWAP_X2:
@@ -622,6 +631,15 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::BUFFER_ATOMIC_OR:
 		case Opcode::BUFFER_ATOMIC_OR_X2:
 		case Opcode::BUFFER_ATOMIC_XOR:
+		case Opcode::BUFFER_ATOMIC_FCMPSWAP:
+		case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
+		case Opcode::BUFFER_ATOMIC_INC:
+		case Opcode::BUFFER_ATOMIC_DEC:
+		case Opcode::BUFFER_ATOMIC_SUB_X2:
+		case Opcode::BUFFER_ATOMIC_SMIN_X2:
+		case Opcode::BUFFER_ATOMIC_SMAX_X2:
+		case Opcode::BUFFER_ATOMIC_UMAX_X2:
+		case Opcode::BUFFER_ATOMIC_XOR_X2:
 		case Opcode::BUFFER_ATOMIC_FMIN:
 		case Opcode::BUFFER_ATOMIC_FMAX:
 		case Opcode::BUFFER_LOAD_SBYTE:
@@ -633,6 +651,12 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::FLAT_LOAD_USHORT:
 		case Opcode::FLAT_LOAD_SSHORT:
 		case Opcode::FLAT_LOAD_SHORT_D16:
+		case Opcode::FLAT_LOAD_UBYTE_D16:
+		case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SBYTE_D16:
+		case Opcode::FLAT_LOAD_SBYTE_D16_HI:
+		case Opcode::FLAT_STORE_BYTE_D16_HI:
+		case Opcode::FLAT_STORE_SHORT_D16_HI:
 		case Opcode::FLAT_LOAD_SHORT_D16_HI:
 		case Opcode::FLAT_LOAD_DWORD:
 		case Opcode::FLAT_LOAD_DWORDX2:
@@ -664,6 +688,35 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::DS_MAX_RTN_U64:
 		case Opcode::DS_CMPST_RTN_B32:
 		case Opcode::DS_CMPST_RTN_B64:
+		case Opcode::DS_RSUB_U32:
+		case Opcode::DS_CMPST_B32:
+		case Opcode::DS_CMPST_F32:
+		case Opcode::DS_RSUB_RTN_U32:
+		case Opcode::DS_MSKOR_RTN_B32:
+		case Opcode::DS_CMPST_RTN_F32:
+		case Opcode::DS_MIN_RTN_F32:
+		case Opcode::DS_MAX_RTN_F32:
+		case Opcode::DS_SUB_U64:
+		case Opcode::DS_MIN_I64:
+		case Opcode::DS_MAX_I64:
+		case Opcode::DS_MIN_U64:
+		case Opcode::DS_MAX_U64:
+		case Opcode::DS_AND_B64:
+		case Opcode::DS_XOR_B64:
+		case Opcode::DS_CMPST_B64:
+		case Opcode::DS_ADD_RTN_U64:
+		case Opcode::DS_SUB_RTN_U64:
+		case Opcode::DS_MIN_RTN_I64:
+		case Opcode::DS_MAX_RTN_I64:
+		case Opcode::DS_MIN_RTN_U64:
+		case Opcode::DS_AND_RTN_B64:
+		case Opcode::DS_OR_RTN_B64:
+		case Opcode::DS_XOR_RTN_B64:
+		case Opcode::DS_WRXCHG_RTN_B64:
+		case Opcode::DS_WRXCHG2_RTN_B32:
+		case Opcode::DS_ADD_F32:
+		case Opcode::DS_ADD_RTN_F32:
+		case Opcode::DS_WRXCHG2ST64_RTN_B32:
 		case Opcode::DS_AND_B32:
 		case Opcode::DS_AND_RTN_B32:
 		case Opcode::DS_OR_B32:

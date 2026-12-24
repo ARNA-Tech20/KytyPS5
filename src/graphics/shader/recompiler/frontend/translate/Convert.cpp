@@ -87,6 +87,45 @@ void Translator::V_FREXP_EXP_I32_F32(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), finite);
 }
 
+void Translator::V_CVT_32_F64(const Decoder::Instruction& inst, bool signed_value) {
+	// The host conversion is undefined out of range: saturate, and turn NaN into zero.
+	const auto zero   = Float64Constant(0u);
+	const auto source = ReadOperand(inst.src0, IR::Type::F64);
+	const auto nan    = ir.Emit(IR::ValueOpcode::FPIsNan64, {source});
+	const auto number = ir.Emit(IR::ValueOpcode::SelectF64, {nan, zero, source});
+	const auto low    = signed_value ? Float64Constant(0xc1e0000000000000ull) : zero;
+	const auto high =
+	    Float64Constant(signed_value ? 0x41dfffffffc00000ull : 0x41efffffffe00000ull);
+	const auto clamped = ir.Emit(
+	    IR::ValueOpcode::FPMin64, {ir.Emit(IR::ValueOpcode::FPMax64, {number, low}), high});
+	WriteOperand(DestinationOperand(inst),
+	             ir.Emit(signed_value ? IR::ValueOpcode::ConvertS32F64
+	                                  : IR::ValueOpcode::ConvertU32F64,
+	                     {clamped}));
+}
+
+void Translator::V_CVT_NORM_16_F16(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {
+	Write16Bits(DestinationOperand(inst),
+	            PackNorm(opcode, ReadF16AsF32(inst.src0), IR::F32(IR::Value::F32(0.0f))));
+}
+
+void Translator::V_CVT_PKNORM_F16(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {
+	WriteOperand(DestinationOperand(inst),
+	             PackNorm(opcode, ReadF16AsF32(inst.src0), ReadF16AsF32(inst.src1)));
+}
+
+void Translator::V_SAT_PK_U8_I16(const Decoder::Instruction& inst) {
+	const auto source = ReadU32(inst.src0);
+	const auto lane   = [&](uint32_t offset) {
+		const auto value = ir.Emit(IR::ValueOpcode::BitFieldSExtract,
+		                           {source, IR::Value(offset), IR::Value(16u)});
+		const auto low   = ir.Emit(IR::ValueOpcode::SMax32, {value, IR::Value(0u)});
+		return IR::U32(ir.Emit(IR::ValueOpcode::SMin32, {low, IR::Value(255u)}));
+	};
+	Write16Bits(DestinationOperand(inst),
+	            ir.BitwiseOr(lane(0u), ir.ShiftLeftLogical(lane(16u), IR::U32(IR::Value(8u)))));
+}
+
 void Translator::V_CVT_OFF_F32_I4(const Decoder::Instruction& inst) {
 	const auto nibble =
 	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldSExtract,
@@ -104,11 +143,21 @@ void Translator::V_CVT_PKRTZ_F16_F32(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), ir.Emit(IR::ValueOpcode::PackFloat2x16Rtz, {lhs, rhs}));
 }
 
+IR::U32 Translator::PackNorm(IR::ValueOpcode opcode, IR::F32 low, IR::F32 high) {
+	// NaN converts to zero; the host leaves the clamp of a NaN undefined.
+	const auto zero   = IR::F32(IR::Value::F32(0.0f));
+	const auto number = [&](IR::F32 value) {
+		return SelectF32(IR::U1(ir.Emit(IR::ValueOpcode::FPIsNan32, {value})), zero, value);
+	};
+	const auto pair =
+	    ir.Emit(IR::ValueOpcode::CompositeConstructF32x2, {number(low), number(high)});
+	return IR::U32(ir.Emit(opcode, {pair}));
+}
+
 void Translator::V_CVT_PKNORM_F32(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {
-	const auto lhs  = ReadOperand(SourceAt(inst, 0), IR::Type::F32);
-	const auto rhs  = ReadOperand(SourceAt(inst, 1), IR::Type::F32);
-	const auto pair = ir.Emit(IR::ValueOpcode::CompositeConstructF32x2, {lhs, rhs});
-	WriteOperand(DestinationOperand(inst), ir.Emit(opcode, {pair}));
+	WriteOperand(DestinationOperand(inst),
+	             PackNorm(opcode, IR::F32(ReadOperand(SourceAt(inst, 0), IR::Type::F32)),
+	                      IR::F32(ReadOperand(SourceAt(inst, 1), IR::Type::F32))));
 }
 
 void Translator::V_CVT_PK_U8_F32(const Decoder::Instruction& inst) {

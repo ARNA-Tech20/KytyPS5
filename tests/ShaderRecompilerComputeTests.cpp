@@ -96,6 +96,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -25699,7 +25700,8 @@ void CompareGraphicsWords(const GraphicsCase &test,
   Fail(test.name, "graphics readback", out.str());
 }
 
-void RunCase(VulkanHarness *vulkan, const TestCase &test) {
+void RunCase(VulkanHarness *vulkan, const TestCase &test,
+             std::vector<u32> *result = nullptr) {
   auto compiled = CompileCase(test, vulkan != nullptr ? vulkan->SubgroupSize() : 64u);
   if (test.image_descriptor_swizzle != DstSel(4, 5, 6, 7) &&
       !compiled.program.info.images.empty()) {
@@ -25831,6 +25833,10 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
   vulkan->DestroyImage(&storage_image_uint);
   vulkan->DestroyBuffer(&gds_buffer);
   vulkan->DestroyBuffer(&buffer);
+  if (result != nullptr) {
+    *result = std::move(actual);
+    return;
+  }
   CompareWords(test, "readback", test.expected, actual);
   std::printf("[compute] %-32s ok\n", test.name);
 }
@@ -40518,6 +40524,58 @@ TestCase GlobalLoadShortD16Captured(u32 wave_size, bool high = false) {
   return test;
 }
 
+TestCase FlatByteD16LoadsAndHighStores() {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  struct Load {
+    u32 opcode;
+    u32 expected;
+  };
+  // Memory holds the bytes 0x7f 0x85 0x01 0xfe.
+  constexpr Load loads[] = {{0x20, 0x12340085u}, {0x21, 0x00855678u},
+                            {0x22, 0x1234ff85u}, {0x23, 0xff855678u}};
+  TestCase test;
+  test.name = "FlatByteD16LoadsAndHighStores";
+  auto &code = test.code;
+  AppendVMovLiteral(&code, 20, static_cast<u32>(GuestBase));
+  AppendVMovLiteral(&code, 21, static_cast<u32>(GuestBase >> 32u));
+  for (const auto &load : loads) {
+    AppendVMovLiteral(&code, 3, 0x12345678u);
+    // GLC only selects the caches of a load.
+    code.push_back(EncodeFlat0(load.opcode, 2, 1) | (load.opcode == 0x20 ? 1u << 16u : 0u));
+    code.push_back(EncodeFlat1(3, 0x7d, 0, 20));
+    AppendStoreVgpr(&code, 3, static_cast<u32>(test.expected.size()));
+    test.expected.push_back(load.expected);
+  }
+  // Scratch: writable global addresses are not supported.
+  AppendVMovU32(&code, 20, 0u);
+  AppendVMovLiteral(&code, 3, 0x11112222u);
+  AppendVMovU32(&code, 4, 4u);
+  code.push_back(EncodeFlat0(0x1d, 1, 0));
+  code.push_back(EncodeFlat1(0, 0x7d, 3, 20));
+  AppendVMovLiteral(&code, 3, 0xaabbccddu);
+  code.push_back(EncodeFlat0(0x19, 1, 1)); // scratch_store_byte_d16_hi
+  code.push_back(EncodeFlat1(0, 0x7d, 3, 20));
+  code.push_back(EncodeFlat0(0x1b, 1, 6)); // scratch_store_short_d16_hi
+  code.push_back(EncodeFlat1(0, 0x7d, 3, 20));
+  for (u32 dword = 0; dword < 2u; dword++) {
+    code.push_back(EncodeFlat0(0x0c, 1, dword * 4u));
+    code.push_back(EncodeFlat1(3, 0x7d, 0, 20));
+    AppendStoreVgpr(&code, 3, static_cast<u32>(std::size(loads)) + dword);
+  }
+  AppendEnd(&code);
+  test.initial = {0, 0, 0, 0, 0, 0, 0xfe01857fu};
+  test.expected.insert(test.expected.end(), {0x1111bb22u, 0xaabb0004u});
+  test.opcodes = {O::V_MOV_B32, O::FLAT_LOAD_UBYTE_D16, O::FLAT_LOAD_UBYTE_D16_HI,
+                  O::FLAT_LOAD_SBYTE_D16, O::FLAT_LOAD_SBYTE_D16_HI,
+                  O::FLAT_STORE_BYTE_D16_HI, O::FLAT_STORE_SHORT_D16_HI,
+                  O::FLAT_STORE_DWORDX2, O::FLAT_LOAD_DWORD, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.bda_mappings = {{GuestBase, 24}};
+  test.compute_info.scratch_size_dwords = 2;
+  return test;
+}
+
 TestCase FlatLoadShortD16AddressSegments(bool high = false) {
   using O = ShaderOpcode;
   constexpr uint64_t GuestBase = 0x0000000110000000ull;
@@ -44860,13 +44918,16 @@ TestCase ImageA16BiasTakesWholeVgpr() {
   return test;
 }
 
-// Each A16 1D gradient, and each of the last two 3D ones, takes the low half of its own VGPR. Their
-// high halves hold 0.0625, which would move the coordinates if read as part of the address.
-template <u32 dim> TestCase ImageA16GradientsTakeOwnVgpr() {
+// The gradients of a G16 opcode pack their components in pairs, and an odd last component takes the
+// low half of its own VGPR. The high halves hold 0.0625, which would move the coordinates if read
+// as part of the address. A16 alone leaves the gradients at 32 bits.
+template <u32 dim, bool g16> TestCase ImageA16GradientsTakeOwnVgpr() {
   using O = ShaderOpcode;
   constexpr bool volume = dim == 2u;
-  constexpr std::array names{"ImageA16GradientsTakeOwnVgpr1D", "ImageA16GradientsTakeOwnVgpr3D",
-                             "ImageA16GradientsTakeOwnVgpr1DArray"};
+  constexpr std::array names{
+      g16 ? "ImageG16GradientsTakeOwnVgpr1D" : "ImageA16WideGradients1D",
+      g16 ? "ImageG16GradientsTakeOwnVgpr3D" : "ImageA16WideGradients3D",
+      g16 ? "ImageG16GradientsTakeOwnVgpr1DArray" : "ImageA16WideGradients1DArray"};
   constexpr std::array types{Prospero::ImageType::kColor1D, Prospero::ImageType::kColor3D,
                              Prospero::ImageType::kColor1DArray};
   constexpr std::array views{vk::ImageViewType::e2D, vk::ImageViewType::e3D,
@@ -44874,19 +44935,22 @@ template <u32 dim> TestCase ImageA16GradientsTakeOwnVgpr() {
   TestCase test;
   test.name = names[dim / 2u];
   u32 vaddr = 20;
-  if constexpr (volume) {
-    AppendVMovU32(&test.code, vaddr++, 0); // dh.x, dh.y
-    AppendVMovU32(&test.code, vaddr++, 0); // dh.z, dv.x
+  for (u32 gradient = 0; gradient < 2u; gradient++) {
+    if constexpr (!g16) {
+      for (u32 axis = 0; axis < (volume ? 3u : 1u); axis++) AppendVMovU32(&test.code, vaddr++, 0);
+    } else {
+      if constexpr (volume) AppendVMovU32(&test.code, vaddr++, 0); // x, y
+      AppendVMovLiteral(&test.code, vaddr++, 0x2c000000u);         // the last axis
+    }
   }
-  AppendVMovLiteral(&test.code, vaddr++, 0x2c000000u); // 1D dh or 3D dv.y
-  AppendVMovLiteral(&test.code, vaddr++, 0x2c000000u); // 1D dv or 3D dv.z
   if constexpr (volume) {
     AppendVMovLiteral(&test.code, vaddr++, 0x36003900u); // x=0.625, y=0.375: texel (2, 1)
     AppendVMovLiteral(&test.code, vaddr, 0x2c003800u);   // z=0.5
   } else {
     AppendVMovLiteral(&test.code, vaddr, 0x3c003900u); // x=0.625, slice 1: texel 2 of layer 1
   }
-  test.code.push_back(EncodeMimg0(0x22, 0x1, 0, false, dim)); // image_sample_d
+  // image_sample_d_g16 or image_sample_d
+  test.code.push_back(EncodeMimg0(g16 ? 0xa2 : 0x22, 0x1, 0, false, dim));
   test.code.push_back(EncodeMimg1(0, 20, 0, 0, true));
   AppendStoreVgpr(&test.code, 0, 0);
   AppendEnd(&test.code);
@@ -44901,6 +44965,47 @@ template <u32 dim> TestCase ImageA16GradientsTakeOwnVgpr() {
   test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32_32_32_32Float);
   test.user_data[3] = static_cast<u32>(types[dim / 2u]) << 28u;
   test.has_user_data = true;
+  test.required_spirv = {"OpImageSampleExplicitLod", "Grad"};
+  return test;
+}
+
+// Each gradient component selects the second mip level on its own: a component read from the wrong
+// bits leaves the base level or moves the coordinates.
+TestCase ImageGradientComponentsSelectMip(bool a16, bool g16) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = g16 ? (a16 ? "ImageGradientMipA16G16" : "ImageGradientMipG16")
+                  : (a16 ? "ImageGradientMipA16" : "ImageGradientMip");
+  for (u32 component = 0; component < 4u; component++) {
+    u32 vaddr = 20;
+    if (g16) {
+      for (u32 pair = 0; pair < 2u; pair++) {
+        const u32 value = component / 2u == pair ? 0x3800u << (component % 2u * 16u) : 0u;
+        AppendVMovLiteral(&test.code, vaddr++, value);
+      }
+    } else {
+      for (u32 index = 0; index < 4u; index++) {
+        AppendVMovLiteral(&test.code, vaddr++, index == component ? 0x3f000000u : 0u);
+      }
+    }
+    if (a16) {
+      AppendVMovLiteral(&test.code, vaddr++, 0x34003a00u); // x=0.75, y=0.25: texel (1, 0) of mip 1
+    } else {
+      AppendVMovLiteral(&test.code, vaddr++, 0x3f400000u);
+      AppendVMovLiteral(&test.code, vaddr++, 0x3e800000u);
+    }
+    test.code.push_back(EncodeMimg0(g16 ? 0xa2 : 0x22, 0x1));
+    test.code.push_back(EncodeMimg1(0, 20, 0, 0, a16));
+    AppendStoreVgpr(&test.code, 0, component);
+    test.expected.push_back(std::bit_cast<u32>(102.0f));
+  }
+  AppendEnd(&test.code);
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_SAMPLE, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.sampled_image_rgba_mips = {MakeRampImage(), MakeRgbaImage(2, 2), MakeRgbaImage(1, 1)};
+  for (u32 texel = 0; texel < 4u; texel++) {
+    SetRgbaPixel(&test.sampled_image_rgba_mips[1], 2, texel % 2u, texel / 2u,
+                 std::bit_cast<u32>(float(101u + texel)), 0, 0, 0);
+  }
   test.required_spirv = {"OpImageSampleExplicitLod", "Grad"};
   return test;
 }
@@ -50999,6 +51104,7 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(GlobalLoadShortD16Captured(64));
   cases.push_back(GlobalLoadShortD16Captured(32, true));
   cases.push_back(GlobalLoadShortD16Captured(64, true));
+  cases.push_back(FlatByteD16LoadsAndHighStores());
   cases.push_back(FlatLoadShortD16AddressSegments());
   cases.push_back(FlatLoadShortD16AddressSegments(true));
   cases.push_back(GlobalLoadShortD16HiMergesOldDestination(32));
@@ -51159,9 +51265,17 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageSampleOffsetsReadFourNeighbors<64>);
   AddCase(ImageSampleA16CompareBiasRdna2AddressOrder);
   AddCase(ImageA16BiasTakesWholeVgpr);
-  AddCase(ImageA16GradientsTakeOwnVgpr<0>);
-  AddCase(ImageA16GradientsTakeOwnVgpr<4>);
-  AddCase(ImageA16GradientsTakeOwnVgpr<2>);
+  AddCase(ImageA16GradientsTakeOwnVgpr<0, true>);
+  AddCase(ImageA16GradientsTakeOwnVgpr<4, true>);
+  AddCase(ImageA16GradientsTakeOwnVgpr<2, true>);
+  AddCase(ImageA16GradientsTakeOwnVgpr<0, false>);
+  AddCase(ImageA16GradientsTakeOwnVgpr<4, false>);
+  AddCase(ImageA16GradientsTakeOwnVgpr<2, false>);
+  for (const bool a16 : {false, true}) {
+    for (const bool g16 : {false, true}) {
+      cases.push_back(ImageGradientComponentsSelectMip(a16, g16));
+    }
+  }
   AddCase(ImageGatherCompareOpcodes);
   AddCase(ImageStoreVariants);
   AddCase(ImageD16StoreUnpacksHalfPairs);
@@ -58416,6 +58530,46 @@ void CheckPm4RewindResume(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// Runs the programs written by tests/reference/gen.py, one per line, and prints the storage buffer
+// after each: "name;wave size;threads;code words;buffer words".
+void RunReferencePrograms(const char *path, int first) {
+  VulkanHarness vulkan;
+  std::ifstream input(path);
+  std::string line;
+  const auto parse = [](const std::string &text) {
+    std::vector<u32> words;
+    std::istringstream stream(text);
+    for (std::string word; stream >> word;) {
+      words.push_back(static_cast<u32>(std::stoul(word, nullptr, 16)));
+    }
+    return words;
+  };
+  for (int index = 0; std::getline(input, line); index++) {
+    if (index < first) continue;
+    std::vector<std::string> fields;
+    std::istringstream stream(line);
+    for (std::string field; std::getline(stream, field, ';');) fields.push_back(field);
+    Require(path, "program list", fields.size() == 5u, "malformed line");
+    std::printf("RUN %d %s\n", index, fields[0].c_str());
+    TestCase test;
+    test.name = fields[0].c_str();
+    test.code = parse(fields[3]);
+    test.initial = parse(fields[4]);
+    test.expected.resize(test.initial.size());
+    test.compute_info.wave_size = static_cast<u32>(std::stoul(fields[1]));
+    test.compute_info.threads_num[0] = static_cast<u32>(std::stoul(fields[2]));
+    test.compute_info.threads_num[1] = 1;
+    test.compute_info.threads_num[2] = 1;
+    test.compute_info.thread_ids_num = 1;
+    test.has_compute_info = true;
+    std::vector<u32> result;
+    RunCase(&vulkan, test, &result);
+    std::printf("OUT");
+    for (const u32 word : result) std::printf(" %x", word);
+    std::printf("\n");
+  }
+}
+
 } // namespace
 } // namespace Libs::Graphics
 
@@ -58424,6 +58578,10 @@ int main(int argc, char **argv) {
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
+  if (argc == 4 && std::strcmp(argv[1], "--programs") == 0) {
+    RunReferencePrograms(argv[2], std::atoi(argv[3]));
+    return 0;
+  }
   CheckLeastRecentlyUsedCacheOrdering();
   if (argc == 2 && std::strcmp(argv[1], "--mul-hi24-only") == 0) {
     VulkanHarness vulkan;
@@ -58968,9 +59126,12 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageSampleAndGather());
     RunCase(&vulkan, ImageGatherAddressVariants());
     RunCase(&vulkan, ImageA16BiasTakesWholeVgpr());
-    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<0>());
-    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<4>());
-    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<2>());
+    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<0, true>());
+    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<4, true>());
+    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<2, true>());
+    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<0, false>());
+    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<4, false>());
+    RunCase(&vulkan, ImageA16GradientsTakeOwnVgpr<2, false>());
     RunCase(nullptr, ImageGatherCompareOpcodes());
     return 0;
   }

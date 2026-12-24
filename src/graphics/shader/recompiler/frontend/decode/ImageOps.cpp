@@ -141,6 +141,38 @@ constexpr MimgSampleInfo MIMG_SAMPLE_OPCODE_LIST[] = {
     {0x6fu, "image_sample_c_cd_cl_o",
      ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagCd |
          ImageSampleFlagLodClamp | ImageSampleFlagOffset},
+    {0xa2u, "image_sample_d_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagG16},
+    {0xa3u, "image_sample_d_cl_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagLodClamp | ImageSampleFlagG16},
+    {0xaau, "image_sample_c_d_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagG16},
+    {0xabu, "image_sample_c_d_cl_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagLodClamp | ImageSampleFlagG16},
+    {0xb2u, "image_sample_d_o_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xb3u, "image_sample_d_cl_o_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagLodClamp | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xbau, "image_sample_c_d_o_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xbbu, "image_sample_c_d_cl_o_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagLodClamp | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xe8u, "image_sample_cd_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagG16},
+    {0xe9u, "image_sample_cd_cl_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagLodClamp | ImageSampleFlagG16},
+    {0xeau, "image_sample_c_cd_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagG16},
+    {0xebu, "image_sample_c_cd_cl_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagLodClamp | ImageSampleFlagG16},
+    {0xecu, "image_sample_cd_o_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xedu, "image_sample_cd_cl_o_g16",
+     ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagLodClamp | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xeeu, "image_sample_c_cd_o_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagOffset | ImageSampleFlagG16},
+    {0xefu, "image_sample_c_cd_cl_o_g16",
+     ImageSampleFlagCompare | ImageSampleFlagDerivative | ImageSampleFlagCd | ImageSampleFlagLodClamp | ImageSampleFlagOffset | ImageSampleFlagG16},
     {0xa0u, "image_sample_a", ImageSampleFlagAdjust},
     {0xa1u, "image_sample_cl_a", ImageSampleFlagLodClamp | ImageSampleFlagAdjust},
     {0xa5u, "image_sample_b_a", ImageSampleFlagBias | ImageSampleFlagAdjust},
@@ -323,24 +355,35 @@ uint32_t CountDmaskComponents(uint32_t dmask) {
 
 ImageAddressComponent ImageAddressComponentLayout(uint32_t flags, ImageDimension dimension,
                                                   uint32_t component) {
-	if ((flags & ImageSampleFlagA16) == 0u) return {component * 32u, 32u};
-	// A16 offsets, bias and PCF reference each take a whole VGPR, the bias as a half in its low
-	// 16 bits. The other components pack two per VGPR, except that each 1D derivative and the last
-	// two 3D ones take the low half of their own VGPR.
+	const bool a16 = (flags & ImageSampleFlagA16) != 0u;
+	const bool g16 = (flags & ImageSampleFlagG16) != 0u;
+	if (!a16 && !g16) return {component * 32u, 32u};
+	// Offsets, bias and PCF reference each take a whole VGPR, an A16 bias as a half in its low
+	// 16 bits.
 	const bool     has_bias    = (flags & ImageSampleFlagBias) != 0u;
 	const uint32_t bias_index  = (flags & ImageSampleFlagOffset) != 0u ? 1u : 0u;
 	const uint32_t whole_vgprs = std::popcount(
 	    flags & (ImageSampleFlagOffset | ImageSampleFlagBias | ImageSampleFlagCompare));
 	if (component < whole_vgprs) {
-		return {component * 32u, has_bias && component == bias_index ? 16u : 32u};
+		return {component * 32u, a16 && has_bias && component == bias_index ? 16u : 32u};
 	}
+	// The gradients only are 16 bits wide in the G16 opcodes. The components of each of the two
+	// gradients then pack two per VGPR, an odd last one takes the low half of its own VGPR.
 	const uint32_t axes =
 	    (flags & ImageSampleFlagDerivative) != 0u ? ImageGradientComponents(dimension) : 0u;
-	const uint32_t unpaired = axes % 2u * 2u;
-	const uint32_t paired   = axes * 2u - unpaired;
-	const uint32_t index    = component - whole_vgprs;
-	const uint32_t half     = index + std::clamp(index, paired, paired + unpaired) - paired;
-	return {whole_vgprs * 32u + half * 16u, 16u};
+	const uint32_t index          = component - whole_vgprs;
+	const uint32_t gradient_vgprs = g16 ? (axes + 1u) / 2u : axes;
+	if (index < axes * 2u) {
+		const uint32_t first = whole_vgprs + (index / axes) * gradient_vgprs;
+		const uint32_t axis  = index % axes;
+		return g16 ? ImageAddressComponent {first * 32u + axis * 16u, 16u}
+		           : ImageAddressComponent {(first + axis) * 32u, 32u};
+	}
+	// A16 packs the remaining components two per VGPR.
+	const uint32_t first = whole_vgprs + gradient_vgprs * 2u;
+	const uint32_t rest  = index - axes * 2u;
+	return a16 ? ImageAddressComponent {first * 32u + rest * 16u, 16u}
+	           : ImageAddressComponent {(first + rest) * 32u, 32u};
 }
 
 uint32_t ImageAddressDwordCount(uint32_t flags, ImageDimension dimension, uint32_t components) {

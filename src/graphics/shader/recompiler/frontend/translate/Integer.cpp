@@ -16,8 +16,19 @@ void Translator::Integer16Binary(const Decoder::Instruction& inst, IR::ValueOpco
                                  bool sign) {
 	const auto lhs    = ReadU16AsU32(inst.src0, sign);
 	const auto rhs    = ReadU16AsU32(inst.src1, sign);
-	const auto result = IR::U32(ir.Emit(opcode, {lhs, rhs}));
+	auto       result = IR::U32(ir.Emit(opcode, {lhs, rhs}));
+	if (inst.dst.clamp) {
+		result = SaturateSum16(result, sign);
+	}
 	Write16Bits(DestinationOperand(inst), result);
+}
+
+// Clamps the 32-bit sum or difference of two extended 16-bit values.
+IR::U32 Translator::SaturateSum16(IR::U32 value, bool sign) {
+	if (!sign) {
+		value = IR::U32(ir.Emit(IR::ValueOpcode::SMax32, {value, IR::Value(0u)}));
+	}
+	return Saturate16(value, sign);
 }
 
 void Translator::Integer16Mad(const Decoder::Instruction& inst, bool sign) {
@@ -55,7 +66,8 @@ void Translator::PackedInteger16Binary(const Decoder::Instruction& inst, IR::Val
 	const auto translate_lane = [&](bool high) {
 		const auto lhs = ReadU16LaneAsU32(inst.src0, high, sign);
 		const auto rhs = ReadU16LaneAsU32(inst.src1, high, sign);
-		return IR::U32(ir.Emit(opcode, {lhs, rhs}));
+		const auto result = IR::U32(ir.Emit(opcode, {lhs, rhs}));
+		return inst.dst.clamp ? SaturateSum16(result, sign) : result;
 	};
 	WriteOperand(DestinationOperand(inst),
 	             PackU16Lanes(translate_lane(false), translate_lane(true)));
@@ -63,9 +75,12 @@ void Translator::PackedInteger16Binary(const Decoder::Instruction& inst, IR::Val
 
 void Translator::PackedInteger16Mad(const Decoder::Instruction& inst, bool sign) {
 	const auto translate_lane = [&](bool high) {
-		const auto lhs = ReadU16LaneAsU32(inst.src0, high, false);
-		const auto rhs = ReadU16LaneAsU32(inst.src1, high, false);
-		return ir.IAdd(ir.IMul(lhs, rhs), ReadU16LaneAsU32(inst.src2, high, sign));
+		// The low 16 bits of the product do not depend on the extension.
+		const bool extend = sign && inst.dst.clamp;
+		const auto lhs    = ReadU16LaneAsU32(inst.src0, high, extend);
+		const auto rhs    = ReadU16LaneAsU32(inst.src1, high, extend);
+		const auto result = ir.IAdd(ir.IMul(lhs, rhs), ReadU16LaneAsU32(inst.src2, high, sign));
+		return inst.dst.clamp ? Saturate16(result, sign) : result;
 	};
 	WriteOperand(DestinationOperand(inst),
 	             PackU16Lanes(translate_lane(false), translate_lane(true)));
@@ -265,26 +280,148 @@ void Translator::Integer24(const Decoder::Instruction& inst, bool sign, bool add
 	                           : IR::ValueOpcode::IMul32;
 	auto result = IR::U32(ir.Emit(multiply, {lhs, rhs}));
 	if (addend) {
+		if (inst.dst.clamp) {
+			return WriteClampedMad(inst, lhs, rhs, sign);
+		}
 		result = ir.IAdd(result, ReadU32(inst.src2));
 	}
 	WriteOperand(DestinationOperand(inst), result);
 }
 
-void Translator::V_MAD_U64_U32(const Decoder::Instruction& inst) {
+void Translator::WriteClampedMad(const Decoder::Instruction& inst, IR::U32 lhs, IR::U32 rhs,
+                                 bool sign) {
+	const auto zero   = IR::U32(IR::Value(0u));
+	const auto addend = ReadU32(inst.src2);
+	const auto extend = [&](IR::U32 value) {
+		return ir.ShiftRightArithmetic(value, IR::U32(IR::Value(31u)));
+	};
+	const auto product = ir.ConstructU64(
+	    ir.IMul(lhs, rhs),
+	    IR::U32(ir.Emit(sign ? IR::ValueOpcode::SMulHi : IR::ValueOpcode::UMulHi, {lhs, rhs})));
+	const auto sum = ExtractU64(IR::U64(ir.Emit(
+	    IR::ValueOpcode::IAdd64, {product, ir.ConstructU64(addend, sign ? extend(addend) : zero)})));
+	const auto fits  = ir.IEqual(sum[1], sign ? extend(sum[0]) : zero);
+	const auto limit = sign ? ir.BitwiseXor(extend(sum[1]), IR::U32(IR::Value(0x7fffffffu)))
+	                        : IR::U32(IR::Value(0xffffffffu));
+	WriteOperand(DestinationOperand(inst), ir.Select(fits, sum[0], limit));
+}
+
+void Translator::V_MAD_32_16(const Decoder::Instruction& inst, bool sign) {
+	const auto lhs = ReadU16AsU32(inst.src0, sign);
+	const auto rhs = ReadU16AsU32(inst.src1, sign);
+	if (inst.dst.clamp) {
+		return WriteClampedMad(inst, lhs, rhs, sign);
+	}
+	WriteOperand(DestinationOperand(inst), ir.IAdd(ir.IMul(lhs, rhs), ReadU32(inst.src2)));
+}
+
+void Translator::V_ADD_SUB_NC(const Decoder::Instruction& inst, bool subtract, bool reverse,
+                              bool sign) {
+	const auto opcode = subtract ? IR::ValueOpcode::ISub32 : IR::ValueOpcode::IAdd32;
+	if (!inst.dst.clamp) {
+		return SimpleInteger(inst, opcode, IR::Type::U32, reverse, false, false);
+	}
+	const auto lhs    = ReadU32(reverse ? inst.src1 : inst.src0);
+	const auto rhs    = ReadU32(reverse ? inst.src0 : inst.src1);
+	const auto result = IR::U32(ir.Emit(opcode, {lhs, rhs}));
+	IR::U1     overflow;
+	IR::U32    limit;
+	if (sign) {
+		// The result overflows if its sign differs from lhs and from the value added to lhs.
+		const auto changed = ir.BitwiseXor(lhs, result);
+		const auto other   = subtract ? ir.BitwiseXor(lhs, rhs) : ir.BitwiseXor(rhs, result);
+		overflow = ir.INotEqual(ir.ShiftRightLogical(ir.BitwiseAnd(changed, other),
+		                                             IR::U32(IR::Value(31u))),
+		                        IR::U32(IR::Value(0u)));
+		limit    = ir.BitwiseXor(ir.ShiftRightArithmetic(lhs, IR::U32(IR::Value(31u))),
+		                         IR::U32(IR::Value(0x7fffffffu)));
+	} else {
+		overflow = subtract ? ir.ULessThan(lhs, rhs) : ir.ULessThan(result, lhs);
+		limit    = IR::U32(IR::Value(subtract ? 0u : 0xffffffffu));
+	}
+	WriteOperand(DestinationOperand(inst), ir.Select(overflow, limit, result));
+}
+
+void Translator::V_MAD_64_32(const Decoder::Instruction& inst, bool sign) {
 	const auto lhs = ReadU32(inst.src0);
 	const auto rhs = ReadU32(inst.src1);
 	// Keep the 32x32 product in words: a native widening 64-bit multiply fails NVIDIA compilation
 	// in large vertex shaders (Astro's Playroom). The 64-bit addition stays native.
 	const auto product = ir.ConstructU64(
-	    ir.IMul(lhs, rhs), IR::U32(ir.Emit(IR::ValueOpcode::UMulHi, {lhs, rhs})));
-	const auto result  = ir.Emit(IR::ValueOpcode::IAdd64, {product, ReadU64(inst.src2)});
+	    ir.IMul(lhs, rhs),
+	    IR::U32(ir.Emit(sign ? IR::ValueOpcode::SMulHi : IR::ValueOpcode::UMulHi, {lhs, rhs})));
+	const auto addend = sign ? ReadI64(inst.src2) : ReadU64(inst.src2);
+	const auto result = ir.Emit(IR::ValueOpcode::IAdd64, {product, addend});
 	WriteOperand(DestinationOperand(inst), result);
 	if (inst.dst2.kind != Decoder::OperandKind::Null &&
 	    inst.dst2.kind != Decoder::OperandKind::Unknown) {
 		// The 32x32 product fits in 64 bits, so only the addition can carry.
-		const auto carry = IR::U1(ir.Emit(IR::ValueOpcode::ULessThan64, {result, product}));
+		auto carry = IR::U1(ir.Emit(IR::ValueOpcode::ULessThan64, {result, product}));
+		if (sign) {
+			// Bit 64 of the sum of the sign-extended terms.
+			const auto signs  = ir.BitwiseXor(ExtractU64(product)[1], ExtractU64(addend)[1]);
+			const auto differ = ir.INotEqual(
+			    ir.ShiftRightLogical(signs, IR::U32(IR::Value(31u))), IR::U32(IR::Value(0u)));
+			carry = IR::U1(ir.Emit(IR::ValueOpcode::LogicalXor, {carry, differ}));
+		}
 		WriteVectorMask(inst.dst2, carry);
 	}
+}
+
+void Translator::V_SAD(const Decoder::Instruction& inst, uint32_t bits, uint32_t shift) {
+	const auto lhs = ReadU32(inst.src0);
+	const auto rhs = ReadU32(inst.src1);
+	auto       sum = IR::U32(IR::Value(0u));
+	for (uint32_t offset = 0; offset < 32u; offset += bits) {
+		const auto field = [&](IR::U32 value) {
+			return IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+			                       {value, IR::Value(offset), IR::Value(bits)}));
+		};
+		sum = ir.IAdd(sum, IR::U32(ir.Emit(IR::ValueOpcode::IAbs32,
+		                                   {ir.ISub(field(lhs), field(rhs))})));
+	}
+	if (shift != 0u) {
+		sum = ir.ShiftLeftLogical(sum, IR::U32(IR::Value(shift)));
+	}
+	WriteOperand(DestinationOperand(inst), ir.IAdd(sum, ReadU32(inst.src2)));
+}
+
+void Translator::V_LERP_U8(const Decoder::Instruction& inst) {
+	// (a + b + round) >> 1 for each byte: (a & b) + ((a ^ b) >> 1) + (a ^ b & round & 1).
+	const auto lhs    = ReadU32(inst.src0);
+	const auto rhs    = ReadU32(inst.src1);
+	const auto differ = ir.BitwiseXor(lhs, rhs);
+	const auto half   = ir.ShiftRightLogical(ir.BitwiseAnd(differ, IR::U32(IR::Value(0xfefefefeu))),
+	                                         IR::U32(IR::Value(1u)));
+	const auto round  = ir.BitwiseAnd(ir.BitwiseAnd(differ, ReadU32(inst.src2)),
+	                                  IR::U32(IR::Value(0x01010101u)));
+	WriteOperand(DestinationOperand(inst),
+	             ir.IAdd(ir.IAdd(ir.BitwiseAnd(lhs, rhs), half), round));
+}
+
+void Translator::V_DOT_32(const Decoder::Instruction& inst, uint32_t bits, bool sign,
+                          bool accumulator) {
+	const auto field = [&](const Decoder::Operand& operand, uint32_t index) {
+		if (bits == 16u) {
+			// OP_SEL selects the half of each term.
+			return ReadU16LaneAsU32(operand, index != 0u, sign);
+		}
+		return IR::U32(
+		    ir.Emit(sign ? IR::ValueOpcode::BitFieldSExtract : IR::ValueOpcode::BitFieldUExtract,
+		            {ReadU32(operand), IR::Value(index * bits), IR::Value(bits)}));
+	};
+	auto sum = ReadU32(accumulator ? inst.dst : inst.src2);
+	for (uint32_t index = 0; index < 32u / bits; index++) {
+		sum = ir.IAdd(sum, ir.IMul(field(inst.src0, index), field(inst.src1, index)));
+	}
+	WriteOperand(DestinationOperand(inst), sum);
+}
+
+void Translator::V_SWAP_B32(const Decoder::Instruction& inst) {
+	const auto first  = ReadRawU32(inst.dst);
+	const auto second = ReadRawU32(inst.src0);
+	WriteRawU32(inst.dst, second);
+	WriteRawU32(inst.src0, first);
 }
 
 void Translator::V_SAD_U32(const Decoder::Instruction& inst) {
@@ -437,6 +574,38 @@ void Translator::S_BFE_U32(const Decoder::Instruction& inst, bool sign) {
 	const auto result = IR::U32(ir.Emit(opcode, {source, offset, count}));
 	WriteOperand(DestinationOperand(inst), result);
 	ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+}
+
+IR::U64 Translator::ReadI64(const Decoder::Operand& operand) {
+	// Signed 64-bit sources sign-extend a literal; generic B64 operands zero-extend it.
+	if (operand.kind != Decoder::OperandKind::LiteralConstant) return ReadU64(operand);
+	return IR::U64(IR::Value(static_cast<uint64_t>(static_cast<int64_t>(
+	    static_cast<int32_t>(operand.value)))));
+}
+
+void Translator::S_BFE_I64(const Decoder::Instruction& inst) {
+	const auto field = ReadU32(inst.src1);
+	const auto offset =
+	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {field, IR::Value(0u), IR::Value(6u)}));
+	const auto width =
+	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {field, IR::Value(16u), IR::Value(7u)}));
+	// Move the field to the top and shift it back down. Both shifts are below 64 unless the
+	// width is zero.
+	const auto available = ir.ISub(IR::U32(IR::Value(64u)), offset);
+	const auto count = IR::U32(ir.Emit(IR::ValueOpcode::UMin32, {width, available}));
+	const auto top   = ir.BitwiseAnd(ir.ISub(available, count), IR::U32(IR::Value(63u)));
+	const auto down =
+	    ir.BitwiseAnd(ir.ISub(IR::U32(IR::Value(64u)), count), IR::U32(IR::Value(63u)));
+	const auto shifted = IR::U64(ir.Emit(
+	    IR::ValueOpcode::ShiftRightArithmetic64,
+	    {ir.Emit(IR::ValueOpcode::ShiftLeftLogical64, {ReadI64(inst.src0), top}), down}));
+	const auto empty = ir.IEqual(count, IR::U32(IR::Value(0u)));
+	const auto words = ExtractU64(shifted);
+	const auto zero  = IR::U32(IR::Value(0u));
+	const auto low   = ir.Select(empty, zero, words[0]);
+	const auto high  = ir.Select(empty, zero, words[1]);
+	WriteU32Pair(inst.dst, {low, high});
+	ir.SetScc(ir.INotEqual(ir.BitwiseOr(low, high), zero));
 }
 
 void Translator::S_BFE_U64(const Decoder::Instruction& inst) {

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <bit>
+#include <limits>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -186,6 +187,344 @@ void Translator::V_FREXP_MANT_F32(const Decoder::Instruction& inst) {
 	                                 ir.Select(zero, bits, subnormal));
 	const auto result    = ir.Select(ir.IEqual(exponent, IR::U32(IR::Value(0xffu))), bits, finite);
 	WriteOperand(DestinationOperand(inst), ir.BitCastF32(result));
+}
+
+void Translator::V_LDEXP_F16(const Decoder::Instruction& inst) {
+	// Every half scaled by 2^48 or more overflows, and by 2^-48 or less rounds to zero.
+	const auto exponent = ir.Emit(
+	    IR::ValueOpcode::SMin32,
+	    {ir.Emit(IR::ValueOpcode::SMax32,
+	             {ReadU16AsU32(inst.src1, true), IR::Value(static_cast<uint32_t>(-48))}),
+	     IR::Value(48u)});
+	WriteF16(DestinationOperand(inst),
+	         IR::F32(ir.Emit(IR::ValueOpcode::FPLdexp, {ReadF16AsF32(inst.src0), exponent})));
+}
+
+IR::F64 Translator::Float64Constant(uint64_t bits) {
+	return IR::F64(ir.Emit(IR::ValueOpcode::BitCastF64U64, {IR::Value(bits)}));
+}
+
+void Translator::V_LDEXP_F64(const Decoder::Instruction& inst) {
+	auto value    = IR::F64(ReadOperand(inst.src0, IR::Type::F64));
+	auto exponent = ReadU32(inst.src1);
+	// Three steps cover the whole exponent range, denormals included.
+	for (uint32_t step = 0; step < 3u; step++) {
+		const auto part = IR::U32(ir.Emit(
+		    IR::ValueOpcode::SMin32,
+		    {ir.Emit(IR::ValueOpcode::SMax32,
+		             {exponent, IR::Value(static_cast<uint32_t>(-1000))}),
+		     IR::Value(1000u)}));
+		const auto high = ir.ShiftLeftLogical(ir.IAdd(part, IR::U32(IR::Value(1023u))),
+		                                      IR::U32(IR::Value(20u)));
+		const auto power = ir.Emit(IR::ValueOpcode::BitCastF64U64,
+		                           {ir.ConstructU64(IR::U32(IR::Value(0u)), high)});
+		value    = IR::F64(ir.Emit(IR::ValueOpcode::FPMul64, {value, power}));
+		exponent = ir.ISub(exponent, part);
+	}
+	WriteOperand(DestinationOperand(inst), value);
+}
+
+void Translator::V_RSQ_F64(const Decoder::Instruction& inst) {
+	const auto root =
+	    ir.Emit(IR::ValueOpcode::FPSqrt64, {ReadOperand(inst.src0, IR::Type::F64)});
+	WriteOperand(DestinationOperand(inst), ir.Emit(IR::ValueOpcode::FPRecip64, {root}));
+}
+
+void Translator::V_FREXP_F64(const Decoder::Instruction& inst, bool mantissa) {
+	const auto imm    = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto source = IR::F64(ReadOperand(inst.src0, IR::Type::F64));
+	const auto words  = [&](IR::Value value) {
+		return ExtractU64(IR::U64(ir.Emit(IR::ValueOpcode::BitCastU64F64, {value})));
+	};
+	const auto exponent = [&](IR::U32 high) {
+		return IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+		                       {high, IR::Value(20u), IR::Value(11u)}));
+	};
+	const auto bits = words(source);
+	// Normalize denormals with 2^54.
+	const auto scaled   = words(ir.Emit(IR::ValueOpcode::FPMul64,
+	                                    {source, Float64Constant(0x4350000000000000ull)}));
+	const auto denormal = ir.IEqual(exponent(bits[1]), imm(0u));
+	const auto low      = ir.Select(denormal, scaled[0], bits[0]);
+	const auto high     = ir.Select(denormal, scaled[1], bits[1]);
+	// Zero, infinity and NaN have exponent 0 and are their own mantissa.
+	const auto special = ir.LogicalOr(ir.IEqual(exponent(bits[1]), imm(0x7ffu)),
+	                                  ir.IEqual(exponent(high), imm(0u)));
+	if (!mantissa) {
+		const auto value = ir.ISub(exponent(high), ir.Select(denormal, imm(1076u), imm(1022u)));
+		WriteOperand(DestinationOperand(inst), ir.Select(special, imm(0u), value));
+		return;
+	}
+	const auto fraction =
+	    ir.BitwiseOr(ir.BitwiseAnd(high, imm(0x800fffffu)), imm(0x3fe00000u));
+	const auto result = ir.ConstructU64(ir.Select(special, bits[0], low),
+	                                    ir.Select(special, bits[1], fraction));
+	WriteOperand(DestinationOperand(inst), ir.Emit(IR::ValueOpcode::BitCastF64U64, {result}));
+}
+
+void Translator::V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa) {
+	// Halves are normal numbers after the conversion to F32.
+	const auto imm      = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto bits     = ir.BitCastU32(ReadF16AsF32(inst.src0));
+	const auto exponent = IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+	                                      {bits, IR::Value(23u), IR::Value(8u)}));
+	const auto special =
+	    ir.LogicalOr(ir.IEqual(exponent, imm(0u)), ir.IEqual(exponent, imm(0xffu)));
+	if (!mantissa) {
+		Write16Bits(DestinationOperand(inst),
+		            ir.Select(special, imm(0u), ir.ISub(exponent, imm(126u))));
+		return;
+	}
+	const auto fraction =
+	    ir.BitwiseOr(ir.BitwiseAnd(bits, imm(0x807fffffu)), imm(0x3f000000u));
+	WriteF16(DestinationOperand(inst), ir.BitCastF32(ir.Select(special, bits, fraction)));
+}
+
+IR::F32 Translator::MulLegacy(IR::F32 lhs, IR::F32 rhs) {
+	// Zero times anything is +0.
+	const auto zero    = IR::F32(IR::Value::F32(0.0f));
+	const auto is_zero = [&](IR::F32 value) {
+		return IR::U1(ir.Emit(IR::ValueOpcode::FPOrdEqual32, {value, zero}));
+	};
+	return SelectF32(ir.LogicalOr(is_zero(lhs), is_zero(rhs)), zero,
+	                 IR::F32(ir.Emit(IR::ValueOpcode::FPMul32, {lhs, rhs})));
+}
+
+void Translator::V_MUL_LEGACY(const Decoder::Instruction& inst, bool add, bool accumulator) {
+	auto result = MulLegacy(IR::F32(ReadOperand(inst.src0, IR::Type::F32)),
+	                        IR::F32(ReadOperand(inst.src1, IR::Type::F32)));
+	if (add) {
+		const auto addend =
+		    accumulator ? ir.BitCastF32(ReadRawU32(PlainOperand(inst.dst)))
+		                : IR::F32(ReadOperand(inst.src2, IR::Type::F32));
+		result = IR::F32(ir.Emit(IR::ValueOpcode::FPAdd32, {result, addend}));
+	}
+	WriteOperand(DestinationOperand(inst), result);
+}
+
+void Translator::V_MULLIT_F32(const Decoder::Instruction& inst) {
+	const auto lowest = IR::F32(IR::Value::F32(-std::numeric_limits<float>::max()));
+	const auto s1     = IR::F32(ReadOperand(inst.src1, IR::Type::F32));
+	const auto s2     = IR::F32(ReadOperand(inst.src2, IR::Type::F32));
+	// Unordered compares also catch NaN.
+	const auto invalid = ir.LogicalOr(
+	    IR::U1(ir.Emit(IR::ValueOpcode::FPUnordLessThanEqual32, {s1, lowest})),
+	    IR::U1(ir.Emit(IR::ValueOpcode::FPUnordLessThanEqual32, {s2, IR::Value::F32(0.0f)})));
+	const auto product = MulLegacy(IR::F32(ReadOperand(inst.src0, IR::Type::F32)), s1);
+	WriteOperand(DestinationOperand(inst), SelectF32(invalid, lowest, product));
+}
+
+// The words of a float: its low word is zero except for F64.
+struct Translator::FloatWords {
+	IR::U32 low;
+	IR::U32 high;
+};
+
+Translator::FloatWords Translator::ReadFloatWords(const Decoder::Operand& operand, IR::Type type) {
+	if (type == IR::Type::F64) {
+		const auto words = ExtractU64(
+		    IR::U64(ir.Emit(IR::ValueOpcode::BitCastU64F64, {ReadOperand(operand, type)})));
+		return {words[0], words[1]};
+	}
+	const auto value =
+	    type == IR::Type::F16 ? ReadF16AsF32(operand) : IR::F32(ReadOperand(operand, type));
+	return {IR::U32(IR::Value(0u)), ir.BitCastU32(value)};
+}
+
+IR::U1 Translator::FloatWordsZero(const FloatWords& value) {
+	const auto magnitude = ir.BitwiseAnd(value.high, IR::U32(IR::Value(0x7fffffffu)));
+	return ir.IEqual(ir.BitwiseOr(magnitude, value.low), IR::U32(IR::Value(0u)));
+}
+
+IR::U32 Translator::FloatWordsExponent(const FloatWords& value, bool wide) {
+	return IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+	                       {value.high, IR::Value(wide ? 20u : 23u), IR::Value(wide ? 11u : 8u)}));
+}
+
+void Translator::V_DIV_FIXUP(const Decoder::Instruction& inst, IR::Type type) {
+	const bool wide        = type == IR::Type::F64;
+	const auto imm         = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto quotient    = ReadFloatWords(inst.src0, type);
+	const auto denominator = ReadFloatWords(inst.src1, type);
+	const auto numerator   = ReadFloatWords(inst.src2, type);
+	const auto infinity    = imm(wide ? 0x7ff00000u : 0x7f800000u);
+	const auto quiet       = imm(wide ? 0x00080000u : 0x00400000u);
+	const auto zero        = imm(0u);
+	const auto magnitude   = [&](const FloatWords& value) {
+		return ir.BitwiseAnd(value.high, imm(0x7fffffffu));
+	};
+	const auto is_inf = [&](const FloatWords& value) {
+		return ir.LogicalAnd(ir.IEqual(magnitude(value), infinity), ir.IEqual(value.low, zero));
+	};
+	const auto is_nan = [&](const FloatWords& value) {
+		// A nonzero low word orders an F64 NaN after infinity as well.
+		return ir.LogicalOr(
+		    ir.ULessThan(infinity, magnitude(value)),
+		    ir.LogicalAnd(ir.IEqual(magnitude(value), infinity), ir.INotEqual(value.low, zero)));
+	};
+	const auto sign =
+	    ir.BitwiseAnd(ir.BitwiseXor(denominator.high, numerator.high), imm(0x80000000u));
+	FloatWords result {quotient.low, ir.BitwiseOr(magnitude(quotient), sign)};
+	const auto override_if = [&](IR::U1 condition, IR::U32 low, IR::U32 high) {
+		result = {ir.Select(condition, low, result.low), ir.Select(condition, high, result.high)};
+	};
+	// Refining a quotient that overflowed gives NaN.
+	override_if(is_nan(quotient), zero, ir.BitwiseOr(sign, infinity));
+	if (type != IR::Type::F16) {
+		// The quotient is below half of the smallest denormal.
+		const auto difference = ir.ISub(FloatWordsExponent(numerator, wide),
+		                                FloatWordsExponent(denominator, wide));
+		override_if(IR::U1(ir.Emit(IR::ValueOpcode::SLessThan32,
+		                           {difference,
+		                            IR::Value(static_cast<uint32_t>(wide ? -1075 : -150))})),
+		            zero, sign);
+	}
+	const auto zero_denominator = FloatWordsZero(denominator);
+	const auto zero_numerator   = FloatWordsZero(numerator);
+	const auto inf_denominator  = is_inf(denominator);
+	const auto inf_numerator    = is_inf(numerator);
+	override_if(ir.LogicalOr(inf_denominator, zero_numerator), zero, sign);
+	override_if(ir.LogicalOr(zero_denominator, inf_numerator), zero, ir.BitwiseOr(sign, infinity));
+	override_if(ir.LogicalOr(ir.LogicalAnd(zero_denominator, zero_numerator),
+	                         ir.LogicalAnd(inf_denominator, inf_numerator)),
+	            zero, ir.BitwiseOr(ir.BitwiseOr(infinity, quiet), imm(0x80000000u)));
+	override_if(is_nan(denominator), denominator.low, ir.BitwiseOr(denominator.high, quiet));
+	override_if(is_nan(numerator), numerator.low, ir.BitwiseOr(numerator.high, quiet));
+	WriteFloatWords(inst, result, type);
+}
+
+void Translator::WriteFloatWords(const Decoder::Instruction& inst, const FloatWords& value,
+                                 IR::Type type) {
+	if (type == IR::Type::F64) {
+		WriteOperand(DestinationOperand(inst),
+		             ir.Emit(IR::ValueOpcode::BitCastF64U64,
+		                     {ir.ConstructU64(value.low, value.high)}));
+	} else if (type == IR::Type::F16) {
+		WriteF16(DestinationOperand(inst), ir.BitCastF32(value.high));
+	} else {
+		WriteOperand(DestinationOperand(inst), ir.BitCastF32(value.high));
+	}
+}
+
+IR::Value Translator::ScaleDivision(IR::Value value, IR::U1 up) {
+	if (value.GetType() == IR::Type::F64) {
+		const auto factor = ir.Emit(IR::ValueOpcode::SelectF64,
+		                            {up, Float64Constant(0x47f0000000000000ull),
+		                             Float64Constant(0x37f0000000000000ull)});
+		return ir.Emit(IR::ValueOpcode::FPMul64, {value, factor});
+	}
+	const auto factor = SelectF32(up, IR::F32(IR::Value::F32(0x1p64f)),
+	                              IR::F32(IR::Value::F32(0x1p-64f)));
+	return ir.Emit(IR::ValueOpcode::FPMul32, {value, factor});
+}
+
+void Translator::V_DIV_SCALE(const Decoder::Instruction& inst, IR::Type type) {
+	// Scales the numerator or the denominator (src0 names which) so that neither the reciprocal
+	// nor the quotient of a division leaves the normal range. VCC tells V_DIV_FMAS to scale the
+	// quotient back.
+	const bool wide        = type == IR::Type::F64;
+	const auto imm         = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto source      = ReadFloatWords(inst.src0, type);
+	const auto denominator = ReadFloatWords(inst.src1, type);
+	const auto numerator   = ReadFloatWords(inst.src2, type);
+	const auto same        = [&](const FloatWords& other) {
+		return ir.LogicalAnd(ir.IEqual(source.low, other.low), ir.IEqual(source.high, other.high));
+	};
+	const auto magnitude = [&](const FloatWords& value) {
+		return ir.ConstructU64(value.low, ir.BitwiseAnd(value.high, imm(0x7fffffffu)));
+	};
+	const auto less = [&](IR::Value lhs, uint64_t high) {
+		return IR::U1(ir.Emit(IR::ValueOpcode::SLessThan64, {lhs, IR::Value(uint64_t {high << 32u})}));
+	};
+	const uint64_t one_exponent  = wide ? 0x00100000u : 0x00800000u;
+	const auto     numerator_exp = FloatWordsExponent(numerator, wide);
+	const auto     difference =
+	    ir.ISub(numerator_exp, FloatWordsExponent(denominator, wide));
+	const auto large_quotient =
+	    IR::U1(ir.Emit(IR::ValueOpcode::SGreaterThanEqual32,
+	                   {difference, IR::Value(wide ? 768u : 96u)}));
+	const auto denormal_denominator =
+	    ir.IEqual(FloatWordsExponent(denominator, wide), imm(0u));
+	// 1 / d is denormal above 2^126 (2^1022), n / d when |n| < |d| * 2^-126 (2^-1022).
+	const auto denormal_reciprocal = IR::U1(
+	    ir.Emit(IR::ValueOpcode::ULessThan64,
+	            {IR::Value(uint64_t {wide ? 0x7fd0000000000000u : 0x7e80000000000000u}),
+	             magnitude(denominator)}));
+	const auto denormal_quotient =
+	    less(ir.Emit(IR::ValueOpcode::ISub64, {magnitude(numerator), magnitude(denominator)}),
+	         static_cast<uint32_t>(-static_cast<int32_t>((wide ? 1022u : 126u) * one_exponent)));
+	const auto tiny_numerator = ir.ULessThan(numerator_exp, imm(wide ? 54u : 24u));
+	const auto invalid =
+	    ir.LogicalOr(FloatWordsZero(denominator), FloatWordsZero(numerator));
+
+	const auto no   = IR::U1(IR::Value(false));
+	const auto yes  = IR::U1(IR::Value(true));
+	const auto pick = [&](IR::U1 condition, IR::U1 lhs, IR::U1 rhs) {
+		return IR::U1(ir.Emit(IR::ValueOpcode::SelectU1, {condition, lhs, rhs}));
+	};
+	const auto is_denominator = same(denominator);
+	const auto is_numerator   = same(numerator);
+	// Later overrides win: this is the reverse of the architectural if-else chain.
+	auto up   = tiny_numerator;
+	auto down = no;
+	auto flag = no;
+	up        = pick(denormal_quotient, is_numerator, up);
+	flag      = pick(denormal_quotient, yes, flag);
+	up        = pick(denormal_reciprocal, no, up);
+	down      = pick(denormal_reciprocal, pick(denormal_quotient, is_denominator, yes), down);
+	flag      = pick(denormal_reciprocal, denormal_quotient, flag);
+	up        = pick(denormal_denominator, yes, up);
+	down      = pick(denormal_denominator, no, down);
+	flag      = pick(denormal_denominator, no, flag);
+	up        = pick(large_quotient, is_denominator, up);
+	down      = pick(large_quotient, no, down);
+	flag      = pick(large_quotient, yes, flag);
+	flag      = ir.LogicalAnd(flag, ir.LogicalNot(invalid));
+
+	const auto value  = ReadOperand(inst.src0, type);
+	const auto scaled = ReadBits(ScaleDivision(value, up));
+	const auto choose = [&](IR::U32 original, IR::U32 modified, uint32_t nan) {
+		return ir.Select(invalid, imm(nan),
+		                 ir.Select(ir.LogicalOr(up, down), modified, original));
+	};
+	const FloatWords result {choose(source.low, scaled.low, 0u),
+	                         choose(source.high, scaled.high, wide ? 0xfff80000u : 0xffc00000u)};
+	WriteFloatWords(inst, result, type);
+	WriteVectorMask(inst.dst2, flag);
+}
+
+Translator::FloatWords Translator::ReadBits(IR::Value value) {
+	if (value.GetType() == IR::Type::F64) {
+		const auto words =
+		    ExtractU64(IR::U64(ir.Emit(IR::ValueOpcode::BitCastU64F64, {value})));
+		return {words[0], words[1]};
+	}
+	return {IR::U32(IR::Value(0u)), ir.BitCastU32(IR::F32(value))};
+}
+
+void Translator::V_DIV_FMAS(const Decoder::Instruction& inst, IR::Type type) {
+	const bool wide     = type == IR::Type::F64;
+	const auto quotient = ReadOperand(inst.src2, type);
+	const auto fused =
+	    ir.Emit(wide ? IR::ValueOpcode::FPFma64 : IR::ValueOpcode::FPFma32,
+	            {ReadOperand(inst.src0, type), ReadOperand(inst.src1, type), quotient});
+	// V_DIV_SCALE scaled a large quotient down and a denormal quotient up.
+	const auto large = ir.ULessThan(IR::U32(IR::Value(wide ? 1023u : 127u)),
+	                                FloatWordsExponent(ReadBits(quotient), wide));
+	const auto scaled = ScaleDivision(fused, large);
+	const auto vcc    = ReadMask(ConditionOperand(Decoder::OperandKind::VccLo));
+	WriteOperand(DestinationOperand(inst),
+	             ir.Emit(wide ? IR::ValueOpcode::SelectF64 : IR::ValueOpcode::SelectF32,
+	                     {vcc, scaled, fused}));
+}
+
+void Translator::V_DOT2_F32_F16(const Decoder::Instruction& inst) {
+	auto sum = IR::F32(ReadMixF32(inst.src2));
+	for (const bool high: {false, true}) {
+		sum = IR::F32(ir.Emit(IR::ValueOpcode::FPFma32, {ReadF16LaneAsF32(inst.src0, high),
+		                                                 ReadF16LaneAsF32(inst.src1, high), sum}));
+	}
+	WriteOperand(DestinationOperand(inst), sum);
 }
 
 void Translator::V_DOT2C_F32_F16(const Decoder::Instruction& inst) {

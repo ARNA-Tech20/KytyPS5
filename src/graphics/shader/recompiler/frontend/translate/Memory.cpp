@@ -162,6 +162,8 @@ Decoder::Operand MemorySourceAt(const Decoder::Instruction& decoded, uint32_t in
 	}
 	if (decoded.family == Decoder::Family::FLAT) {
 		const bool store = decoded.opcode == Decoder::Opcode::FLAT_STORE_BYTE ||
+		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_BYTE_D16_HI ||
+		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_SHORT_D16_HI ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_SHORT ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_DWORD ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_DWORDX2 ||
@@ -488,9 +490,12 @@ void Translator::BUFFER_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode
 	const auto data_src = MemorySourceAt(inst, 0);
 	const auto flags    = AddMemoryInfo(memory, inst.pc);
 	IR::Value  result;
-	if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32) {
-		const auto desired    = ReadU32(data_src);
-		const auto comparator = ReadU32(OffsetOperand(data_src, 1u));
+	if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32 ||
+	    opcode == IR::ValueOpcode::BufferAtomicCmpSwap64) {
+		const bool wide       = opcode == IR::ValueOpcode::BufferAtomicCmpSwap64;
+		const auto desired    = wide ? IR::Value(ReadU64(data_src)) : IR::Value(ReadU32(data_src));
+		const auto comparator = wide ? IR::Value(ReadU64(OffsetOperand(data_src, 2u)))
+		                             : IR::Value(ReadU32(OffsetOperand(data_src, 1u)));
 		result = ir.Emit(opcode,
 		                 {resource, address.index, address.offset, address.soffset, desired,
 		                  comparator, ir.GetExec()},
@@ -770,6 +775,23 @@ void Translator::DS_READ(const Decoder::Instruction& inst) {
 	WriteOperand(inst.dst, WidenSubdword(loaded, memory.data_bits, memory.data_signed));
 }
 
+void Translator::DS_WRXCHG2(const Decoder::Instruction& inst) {
+	const auto memory  = MemoryInfoFromDecoded(inst);
+	const auto address = DsAddress(inst, ReadU32(inst.src0));
+	auto       first   = memory;
+	first.data_dwords = first.component_count = 1u;
+	auto second                               = first;
+	second.offset                             = memory.secondary_offset;
+	const auto data0 = ReadU32(inst.src1);
+	const auto data1 = ReadU32(inst.src2);
+	const auto old0  = ir.Emit(IR::ValueOpcode::SharedAtomicSwap32, {address, data0, ir.GetExec()},
+	                           AddMemoryInfo(first, inst.pc));
+	const auto old1  = ir.Emit(IR::ValueOpcode::SharedAtomicSwap32, {address, data1, ir.GetExec()},
+	                           AddMemoryInfo(second, inst.pc));
+	WriteOperand(inst.dst, old0);
+	WriteOperand(OffsetOperand(inst.dst, 1u), old1);
+}
+
 void Translator::DS_READ2(const Decoder::Instruction& inst) {
 	const auto memory       = MemoryInfoFromDecoded(inst);
 	const auto width        = memory.data_dwords / 2u;
@@ -995,6 +1017,10 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_X:
 		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XY:
 		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XYZ:
+		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_D16_X:
+		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_D16_XY:
+		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ:
+		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW:
 		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XYZW: return BUFFER_LOAD(inst);
 
 		case Decoder::Opcode::BUFFER_STORE_DWORD:
@@ -1017,12 +1043,35 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::TBUFFER_STORE_FORMAT_X:
 		case Decoder::Opcode::TBUFFER_STORE_FORMAT_XY:
 		case Decoder::Opcode::TBUFFER_STORE_FORMAT_XYZ:
+		case Decoder::Opcode::TBUFFER_STORE_FORMAT_D16_X:
+		case Decoder::Opcode::TBUFFER_STORE_FORMAT_D16_XY:
+		case Decoder::Opcode::TBUFFER_STORE_FORMAT_D16_XYZ:
+		case Decoder::Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
 		case Decoder::Opcode::TBUFFER_STORE_FORMAT_XYZW: return BUFFER_STORE(inst);
 
 		case Decoder::Opcode::BUFFER_ATOMIC_SWAP:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSwap32);
 		case Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap32);
+		// Compares bits: only signed zeros and NaN differ from a floating-point comparison.
+		case Decoder::Opcode::BUFFER_ATOMIC_FCMPSWAP:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap32);
+		case Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap64);
+		case Decoder::Opcode::BUFFER_ATOMIC_INC:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicInc32);
+		case Decoder::Opcode::BUFFER_ATOMIC_DEC:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicDec32);
+		case Decoder::Opcode::BUFFER_ATOMIC_SUB_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicISub64);
+		case Decoder::Opcode::BUFFER_ATOMIC_SMIN_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSMin64);
+		case Decoder::Opcode::BUFFER_ATOMIC_SMAX_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSMax64);
+		case Decoder::Opcode::BUFFER_ATOMIC_UMAX_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicUMax64);
+		case Decoder::Opcode::BUFFER_ATOMIC_XOR_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicXor64);
 		case Decoder::Opcode::BUFFER_ATOMIC_SWAP_X2:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSwap64);
 		case Decoder::Opcode::BUFFER_ATOMIC_ADD:
@@ -1058,6 +1107,62 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 
 		case Decoder::Opcode::DS_ADD_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd32, false);
+		case Decoder::Opcode::DS_RSUB_U32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicRSub32, false);
+		case Decoder::Opcode::DS_CMPST_B32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap32, false);
+		case Decoder::Opcode::DS_CMPST_F32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap32, false);
+		case Decoder::Opcode::DS_RSUB_RTN_U32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicRSub32, true);
+		case Decoder::Opcode::DS_MSKOR_RTN_B32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicMaskedOr32, true);
+		case Decoder::Opcode::DS_CMPST_RTN_F32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap32, true);
+		case Decoder::Opcode::DS_MIN_RTN_F32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicFMin32, true);
+		case Decoder::Opcode::DS_MAX_RTN_F32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicFMax32, true);
+		case Decoder::Opcode::DS_SUB_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicISub64, false);
+		case Decoder::Opcode::DS_MIN_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMin64, false);
+		case Decoder::Opcode::DS_MAX_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMax64, false);
+		case Decoder::Opcode::DS_MIN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMin64, false);
+		case Decoder::Opcode::DS_MAX_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMax64, false);
+		case Decoder::Opcode::DS_AND_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicAnd64, false);
+		case Decoder::Opcode::DS_XOR_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicXor64, false);
+		case Decoder::Opcode::DS_CMPST_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap64, false);
+		case Decoder::Opcode::DS_ADD_RTN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd64, true);
+		case Decoder::Opcode::DS_SUB_RTN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicISub64, true);
+		case Decoder::Opcode::DS_MIN_RTN_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMin64, true);
+		case Decoder::Opcode::DS_MAX_RTN_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMax64, true);
+		case Decoder::Opcode::DS_MIN_RTN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMin64, true);
+		case Decoder::Opcode::DS_AND_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicAnd64, true);
+		case Decoder::Opcode::DS_OR_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicOr64, true);
+		case Decoder::Opcode::DS_XOR_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicXor64, true);
+		case Decoder::Opcode::DS_WRXCHG_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSwap64, true);
+		case Decoder::Opcode::DS_ADD_F32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicFAdd32, false);
+		case Decoder::Opcode::DS_ADD_RTN_F32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicFAdd32, true);
+		case Decoder::Opcode::DS_WRXCHG2_RTN_B32:
+		case Decoder::Opcode::DS_WRXCHG2ST64_RTN_B32: return DS_WRXCHG2(inst);
 		case Decoder::Opcode::DS_ADD_U64:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd64, false);
 		case Decoder::Opcode::DS_ADD_RTN_U32:
@@ -1152,6 +1257,10 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::FLAT_LOAD_USHORT:
 		case Decoder::Opcode::FLAT_LOAD_SSHORT:
 		case Decoder::Opcode::FLAT_LOAD_SHORT_D16:
+		case Decoder::Opcode::FLAT_LOAD_UBYTE_D16:
+		case Decoder::Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Decoder::Opcode::FLAT_LOAD_SBYTE_D16:
+		case Decoder::Opcode::FLAT_LOAD_SBYTE_D16_HI:
 		case Decoder::Opcode::FLAT_LOAD_SHORT_D16_HI:
 		case Decoder::Opcode::FLAT_LOAD_DWORD:
 		case Decoder::Opcode::FLAT_LOAD_DWORDX2:
@@ -1160,6 +1269,8 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 
 		case Decoder::Opcode::FLAT_STORE_BYTE:
 		case Decoder::Opcode::FLAT_STORE_SHORT:
+		case Decoder::Opcode::FLAT_STORE_BYTE_D16_HI:
+		case Decoder::Opcode::FLAT_STORE_SHORT_D16_HI:
 		case Decoder::Opcode::FLAT_STORE_DWORD:
 		case Decoder::Opcode::FLAT_STORE_DWORDX2:
 		case Decoder::Opcode::FLAT_STORE_DWORDX3:
@@ -1198,6 +1309,10 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::DS_READ_I16:
 		case Decoder::Opcode::DS_READ_U16:
 		case Decoder::Opcode::DS_READ_U16_D16:
+		case Decoder::Opcode::DS_READ_U8_D16:
+		case Decoder::Opcode::DS_READ_U8_D16_HI:
+		case Decoder::Opcode::DS_READ_I8_D16:
+		case Decoder::Opcode::DS_READ_I8_D16_HI:
 		case Decoder::Opcode::DS_READ_U16_D16_HI:
 		case Decoder::Opcode::DS_READ_B32:
 		case Decoder::Opcode::DS_READ_B64:

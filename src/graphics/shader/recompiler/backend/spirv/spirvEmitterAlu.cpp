@@ -276,6 +276,11 @@ uint32_t EmitFPRecip32(EmitterState& state, uint32_t arg0) {
 	return Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), source);
 }
 
+uint32_t EmitConvertS32F64(EmitterState& state, uint32_t arg0) {
+	return Unary(state, spv::OpBitcast, TypeU32(state),
+	             Unary(state, spv::OpConvertFToS, TypeI32(state), arg0));
+}
+
 uint32_t EmitFPRecip64(EmitterState& state, uint32_t arg0) {
 	const auto one = state.builder.Constant(spv::OpConstant, TypeF64(state), 0u, 0x3ff00000u);
 	return EmitNative<spv::OpFDiv, IR::Type::F64>(state, one, arg0);

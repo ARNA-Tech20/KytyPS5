@@ -88,6 +88,7 @@ using U32 = TypedValue<Type::U32>;
 using U64 = TypedValue<Type::U64>;
 using F16 = TypedValue<Type::F16>;
 using F32 = TypedValue<Type::F32>;
+using F64 = TypedValue<Type::F64>;
 
 struct Use {
 	Inst*  user    = nullptr;

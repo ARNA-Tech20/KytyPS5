@@ -1541,13 +1541,13 @@ uint32_t EmitBufferFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                        });
 }
 
-void EmitSharedFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
+uint32_t EmitSharedFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem       = ctx.Memory(inst);
 	const bool  max_value = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
-	EmitAtomicUpdate(ctx, inst, mem,
-	                 [max_value](EmitterState& state, uint32_t old, uint32_t value) {
-		                 return EmitDsFloatAtomicReplacement(state, old, value, max_value);
-	                 });
+	return EmitAtomicUpdate(ctx, inst, mem,
+	                        [max_value](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return EmitDsFloatAtomicReplacement(state, old, value, max_value);
+	                        });
 }
 
 uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -1749,9 +1749,32 @@ uint32_t EmitSharedIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
 }
 
-void EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
+uint32_t EmitBufferIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto replacement =
+	    inst.GetOpcode() == IR::ValueOpcode::BufferAtomicInc32 ? AtomicIncrement : AtomicDecrement;
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
+}
+
+uint32_t EmitSharedAtomicRSub32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	                        [](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return Binary(state, spv::OpISub, TypeU32(state), value, old);
+	                        });
+}
+
+uint32_t EmitSharedAtomicFAdd32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	                        [](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return EmitBitcastF32ToU32(
+		                            state, Binary(state, spv::OpFAdd, TypeF32(state),
+		                                          EmitBitcastU32ToF32(state, old),
+		                                          EmitBitcastU32ToF32(state, value)));
+	                        });
+}
+
+uint32_t EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto keep = Unary(ctx.state, spv::OpNot, TypeU32(ctx.state), ctx.Arg(inst, 1));
-	EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
 	                 [keep](EmitterState& state, uint32_t old, uint32_t value) {
 		                 return Binary(state, spv::OpBitwiseOr, TypeU32(state),
 		                               Binary(state, spv::OpBitwiseAnd, TypeU32(state), old, keep), value);

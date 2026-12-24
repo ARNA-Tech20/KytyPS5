@@ -2242,6 +2242,11 @@ void TestVop3FloatConversionDecode() {
                                EncodeVop3Word1(261, 0, 0)};
       Decoder::Instruction inst;
       Decoder::DecodeInstruction(code, 0, inst);
+      if (opcode == Decoder::Opcode::V_CVT_F32_F16 && op_sel == 1u) {
+        Check(inst.opcode == opcode && inst.src0.op_sel,
+              "VOP3 half conversion lost the OP_SEL bit of its source");
+        continue;
+      }
       Check(inst.opcode == Decoder::Opcode::UNSUPPORTED,
             "VOP3 conversion accepted unsupported OP_SEL bits");
     }
@@ -2373,13 +2378,17 @@ void TestNewShaderRecompilerVop1SdwaBfrev() {
             !decoded.src0.sdwa_sext,
         "captured V_BFREV_B32 SDWA source metadata is incorrect");
   for (const uint32_t modifier : {0x00070600u, 0x00140600u, 0x00240600u,
-                                 0x00042600u, 0x00044600u, 0x00040400u,
-                                 0x00041e00u}) {
+                                 0x00042600u, 0x00044600u, 0x00041e00u}) {
     const uint32_t invalid[] = {captured[0], modifier};
     DecodeInstruction(invalid, 0, decoded);
     Check(decoded.word_count == 2 && decoded.opcode == Opcode::UNSUPPORTED,
           "V_BFREV_B32 SDWA accepted unsupported selectors or modifiers");
   }
+  const uint32_t partial[] = {captured[0], 0x00040400u};
+  DecodeInstruction(partial, 0, decoded);
+  Check(decoded.opcode == Opcode::V_BFREV_B32 && decoded.dst.sdwa_sel == 4 &&
+            decoded.src0.sdwa_sel == 4,
+        "V_BFREV_B32 SDWA lost its partial destination");
 }
 
 void TestVop2SdwaMulI24Destination() {
@@ -3309,9 +3318,19 @@ void TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16() {
   }
   const uint32_t dpp[] = {EncodeVopc(0xb9u, 250u, 1u), EncodeVop2Dpp(0u)};
   Decoder::DecodeInstruction(dpp, 0u, decoded);
+  Check(decoded.opcode == Decoder::Opcode::V_CMPX_LT_U16 && decoded.src0.dpp &&
+            decoded.dst.kind == Decoder::OperandKind::ExecLo,
+        "V_CMPX_LT_U16 DPP did not decode to an EXEC compare");
+  const uint32_t dpp8[] = {EncodeVopc(0xb9u, 233u, 1u), 0xfac68800u};
+  Decoder::DecodeInstruction(dpp8, 0u, decoded);
+  Check(decoded.opcode == Decoder::Opcode::V_CMPX_LT_U16 && decoded.src0.dpp8 &&
+            !decoded.src1.negate && !decoded.src1.absolute,
+        "V_CMPX_LT_U16 DPP8 lane selectors were read as source modifiers");
+  const uint32_t dpp64[] = {EncodeVopc(0x21u, 250u, 1u), EncodeVop2Dpp(0u)};
+  Decoder::DecodeInstruction(dpp64, 0u, decoded);
   Check(decoded.opcode == Decoder::Opcode::UNSUPPORTED &&
             (decoded.unsupported_reason.find("VOPC DPP modifier is not supported for opcode") != std::string::npos),
-        "V_CMPX_LT_U16 accepted an unsupported DPP encoding");
+        "V_CMP_LT_F64 accepted an unsupported DPP encoding");
 }
 
 void TestNewShaderRecompilerIrLookupMissFailsExplicitly() {
@@ -3617,9 +3636,13 @@ void TestImageAddressOperands() {
       Case{0x20, 1, true, false, 2, 1},  // packed xy
       Case{0x3d, 1, true, false, 5, 4},  // offset, half bias, full dref, packed xy
       Case{0x20, 2, true, true, 3, 2},   // packed xy/z in nonconsecutive VGPRs
-      Case{0x22, 4, true, false, 4, 3},  // a VGPR per 1D gradient, then packed x/slice
-      Case{0x22, 1, true, false, 6, 3},  // packed 2D gradients and xy
-      Case{0x22, 2, true, false, 9, 6},  // packed first four 3D gradients, a VGPR per last two
+      Case{0x22, 4, true, false, 4, 3},  // full 1D gradients, packed x/slice
+      Case{0x22, 1, true, false, 6, 5},  // full 2D gradients, packed xy
+      Case{0x22, 2, true, false, 9, 8},  // full 3D gradients, packed xy/z
+      Case{0xa2, 4, true, false, 4, 3},  // G16: a VGPR per 1D gradient, packed x/slice
+      Case{0xa2, 1, true, false, 6, 3},  // G16: a VGPR per 2D gradient, packed xy
+      Case{0xa2, 1, false, false, 6, 4}, // G16: a VGPR per 2D gradient, full xy
+      Case{0xa2, 2, true, false, 9, 6},  // G16: two VGPRs per 3D gradient, packed xy/z
       Case{0x4c, 1, false, true, 4, 4},  // full dref, xy, and LOD in NSA VGPRs
       Case{0x0e, 1, false, false, 1, 1}, // resource query mip
   };
@@ -3846,7 +3869,7 @@ void TestCustomVintrpMovTranslation() {
   options.input_info.pixel = &mixed_ps_info;
   auto mixed_result = RecompileForTest(mixed_shader, options);
   Check(SpirvHasDecorationValue(mixed_result.spirv, 11u, 5286u) &&
-            SpirvInstructionOpcodeCount(mixed_result.spirv, 133u) == 3u,
+            SpirvExtInstCount(mixed_result.spirv, 50u) == 2u,
         "mixed ordinary/P0 input was not interpolated from per-vertex values");
   CheckSpirvBinaryValidates(mixed_result.spirv);
 
@@ -3888,8 +3911,9 @@ void TestVop3F16InterpolationTranslation() {
         "f16 interpolation input was not per-vertex");
   Check(SpirvExtInstCount(result.spirv, 62u) == 6u,
         "f16 interpolation did not unpack each of the three vertices per read");
-  Check(SpirvInstructionOpcodeCount(result.spirv, 133u) == 6u,
-        "f16 interpolation did not blend three barycentric weights per read");
+  // P0 + I * (P1 - P0) + J * (P2 - P0), as fused multiply-adds.
+  Check(SpirvExtInstCount(result.spirv, 50u) == 4u,
+        "f16 interpolation did not blend two barycentric weights per read");
   CheckSpirvBinaryValidates(result.spirv);
 
   ps_info.interpolator_settings[0] = 0x00000400u;
@@ -13190,17 +13214,19 @@ void TestFlatLoadShortD16HiAddressFields() {
             global_pair.src1.reg == 10,
         "GLOBAL D16 high-half load with SADDR off must use the VGPR pair");
 
-  // DLC is only a cache hint and stays visible; LDS, GLC and SLC on a load and the reserved
-  // segment are not implemented and must keep failing loudly.
+  // DLC, GLC and SLC only select caches and stay visible; LDS and the reserved segment are not
+  // implemented and must keep failing loudly.
   const auto dlc = decode(SegGlobal, 4, 2, DlcBit);
   Check(dlc.opcode == Decoder::Opcode::FLAT_LOAD_SHORT_D16_HI && dlc.dlc && !dlc.glc && !dlc.slc,
         "GLOBAL D16 high-half load lost its DLC hint");
   Check(decode(SegGlobal, 0, 2, LdsBit).opcode == Decoder::Opcode::UNSUPPORTED,
         "FLAT-family D16 high-half load accepted LDS=1");
-  Check(decode(SegGlobal, 0, 2, GlcBit).opcode == Decoder::Opcode::UNSUPPORTED,
-        "FLAT-family D16 high-half load accepted GLC=1");
-  Check(decode(SegGlobal, 0, 2, SlcBit).opcode == Decoder::Opcode::UNSUPPORTED,
-        "FLAT-family D16 high-half load accepted SLC=1 on a load");
+  const auto glc = decode(SegGlobal, 0, 2, GlcBit);
+  Check(glc.opcode == Decoder::Opcode::FLAT_LOAD_SHORT_D16_HI && glc.glc && !glc.slc,
+        "GLOBAL D16 high-half load lost GLC");
+  const auto slc = decode(SegGlobal, 0, 2, SlcBit);
+  Check(slc.opcode == Decoder::Opcode::FLAT_LOAD_SHORT_D16_HI && slc.slc && !slc.glc,
+        "GLOBAL D16 high-half load lost SLC");
   Check(decode(SegReserved, 0, 2).opcode == Decoder::Opcode::UNSUPPORTED,
         "FLAT-family D16 high-half load accepted the reserved segment");
 }
@@ -13305,12 +13331,6 @@ void TestNewShaderRecompilerUnsupportedMemoryDecode() {
   CheckNewDecoderUnsupported(flat_unknown,
                              static_cast<uint32_t>(std::size(flat_unknown)),
                              "FLAT", "opcode=0x7e");
-
-  const uint32_t mtbuf_unknown[] = {EncodeMtbuf0(0x08, 14, 7, 4),
-                                    EncodeMtbuf1(0x08, 9, 0, 1), 0xbf810000u};
-  CheckNewDecoderUnsupported(mtbuf_unknown,
-                             static_cast<uint32_t>(std::size(mtbuf_unknown)),
-                             "MTBUF", "opcode=0x08");
 
   const uint32_t bpermute_gds[] = {
       EncodeDs0(0xb3) | (1u << 17u), EncodeDs1(1, 3, 17), 0xbf810000u};

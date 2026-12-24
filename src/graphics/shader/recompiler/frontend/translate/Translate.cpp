@@ -412,6 +412,17 @@ void Translator::WriteOperand(const Decoder::Operand& operand, IR::Value value) 
 		return;
 	}
 	if (type == IR::Type::F64) {
+		if (operand.omod != 0u) {
+			const uint64_t multiplier = operand.omod == 1u   ? 0x4000000000000000ull
+			                            : operand.omod == 2u ? 0x4010000000000000ull
+			                                                 : 0x3fe0000000000000ull;
+			value = ir.Emit(IR::ValueOpcode::FPMul64, {value, Float64Constant(multiplier)});
+		}
+		if (operand.clamp) {
+			value = ir.Emit(IR::ValueOpcode::FPMax64, {value, Float64Constant(0u)});
+			value = ir.Emit(IR::ValueOpcode::FPMin64,
+			                {value, Float64Constant(0x3ff0000000000000ull)});
+		}
 		value = ir.Emit(IR::ValueOpcode::BitCastU64F64, {value});
 		type  = IR::Type::U64;
 	}
@@ -866,6 +877,20 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_CVT_F64_I32:
 		case Decoder::Opcode::V_CVT_F64_F32:
 		case Decoder::Opcode::V_CVT_F64_U32: include_vector(inst.dst, 2u); break;
+		case Decoder::Opcode::V_MAD_U64_U32:
+		case Decoder::Opcode::V_MAD_I64_I32:
+			include_vector(inst.dst, 2u);
+			include_vector(inst.src2, 2u);
+			break;
+		case Decoder::Opcode::V_LSHLREV_B64:
+		case Decoder::Opcode::V_LSHRREV_B64:
+		case Decoder::Opcode::V_ASHRREV_I64:
+			include_vector(inst.dst, 2u);
+			include_vector(inst.src1, 2u);
+			break;
+		case Decoder::Opcode::V_DIV_SCALE_F64:
+		case Decoder::Opcode::V_DIV_FMAS_F64:
+		case Decoder::Opcode::V_DIV_FIXUP_F64:
 		case Decoder::Opcode::V_FMA_F64: include_vector(inst.src2, 2u); [[fallthrough]];
 		case Decoder::Opcode::V_ADD_F64:
 		case Decoder::Opcode::V_MIN_F64:
@@ -875,7 +900,17 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_TRUNC_F64:
 		case Decoder::Opcode::V_CEIL_F64:
 		case Decoder::Opcode::V_FLOOR_F64:
+		case Decoder::Opcode::V_RNDNE_F64:
+		case Decoder::Opcode::V_RSQ_F64:
+		case Decoder::Opcode::V_SQRT_F64:
+		case Decoder::Opcode::V_FREXP_MANT_F64:
+		case Decoder::Opcode::V_LDEXP_F64:
 		case Decoder::Opcode::V_FRACT_F64: include_vector(inst.dst, 2u); [[fallthrough]];
+		case Decoder::Opcode::V_CVT_I32_F64:
+		case Decoder::Opcode::V_CVT_U32_F64:
+		case Decoder::Opcode::V_FREXP_EXP_I32_F64:
+		case Decoder::Opcode::V_CMP_CLASS_F64:
+		case Decoder::Opcode::V_CMPX_CLASS_F64:
 		case Decoder::Opcode::V_CVT_F32_F64: include_vector(inst.src0, 2u); break;
 		case Decoder::Opcode::V_CMP_F_F64:
 		case Decoder::Opcode::V_CMP_LT_F64:
@@ -951,9 +986,26 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			case Decoder::Opcode::DS_ADD_U64:
 			case Decoder::Opcode::DS_OR_B64:
 			case Decoder::Opcode::DS_MAX_RTN_U64:
+			case Decoder::Opcode::DS_SUB_U64:
+			case Decoder::Opcode::DS_MIN_I64:
+			case Decoder::Opcode::DS_MAX_I64:
+			case Decoder::Opcode::DS_MIN_U64:
+			case Decoder::Opcode::DS_MAX_U64:
+			case Decoder::Opcode::DS_AND_B64:
+			case Decoder::Opcode::DS_XOR_B64:
+			case Decoder::Opcode::DS_ADD_RTN_U64:
+			case Decoder::Opcode::DS_SUB_RTN_U64:
+			case Decoder::Opcode::DS_MIN_RTN_I64:
+			case Decoder::Opcode::DS_MAX_RTN_I64:
+			case Decoder::Opcode::DS_MIN_RTN_U64:
+			case Decoder::Opcode::DS_AND_RTN_B64:
+			case Decoder::Opcode::DS_OR_RTN_B64:
+			case Decoder::Opcode::DS_XOR_RTN_B64:
+			case Decoder::Opcode::DS_WRXCHG_RTN_B64:
 			case Decoder::Opcode::DS_WRITE_B64:
 			case Decoder::Opcode::DS_WRITE_B96:
 			case Decoder::Opcode::DS_WRITE_B128: include_vector(inst.src1, inst.data_dwords); break;
+			case Decoder::Opcode::DS_CMPST_B64:
 			case Decoder::Opcode::DS_CMPST_RTN_B64:
 				include_vector(inst.src1, 2u);
 				include_vector(inst.src2, 2u);

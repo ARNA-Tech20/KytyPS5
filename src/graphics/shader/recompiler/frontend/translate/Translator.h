@@ -130,6 +130,7 @@ private:
 	void IMAGE_BVH8(const Decoder::Instruction& inst);
 	void DS_BVH_STACK(const Decoder::Instruction& inst);
 	void DS_READ2(const Decoder::Instruction& inst);
+	void DS_WRXCHG2(const Decoder::Instruction& inst);
 	void DS_WRITE(const Decoder::Instruction& inst);
 	void DS_WRITE2(const Decoder::Instruction& inst);
 	void DS_APPEND_CONSUME(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
@@ -150,6 +151,7 @@ private:
 	void EmitFloatCompare(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool half);
 	void EmitFloatOrderedCompare(const Decoder::Instruction& inst, bool ordered,
 	                             IR::Type type = IR::Type::F32);
+	void EmitFloat64ClassCompare(const Decoder::Instruction& inst);
 	void EmitFloatClassCompare(const Decoder::Instruction& inst, bool half = false);
 	void V_CVT_F32_UBYTE(const Decoder::Instruction& inst, uint32_t byte_index);
 	void V_CVT_F32_U32(const Decoder::Instruction& inst);
@@ -163,8 +165,13 @@ private:
 	void V_CVT_RPI_I32_F32(const Decoder::Instruction& inst);
 	void V_CVT_FLR_I32_F32(const Decoder::Instruction& inst);
 	void V_FREXP_EXP_I32_F32(const Decoder::Instruction& inst);
+	void V_CVT_32_F64(const Decoder::Instruction& inst, bool signed_value);
+	void V_CVT_NORM_16_F16(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
+	void V_CVT_PKNORM_F16(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
+	void V_SAT_PK_U8_I16(const Decoder::Instruction& inst);
 	void V_CVT_OFF_F32_I4(const Decoder::Instruction& inst);
 	void V_CVT_PKRTZ_F16_F32(const Decoder::Instruction& inst);
+	IR::U32 PackNorm(IR::ValueOpcode opcode, IR::F32 low, IR::F32 high);
 	void V_CVT_PKNORM_F32(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
 	void V_CVT_PK_U8_F32(const Decoder::Instruction& inst);
 	void V_CVT_PK_16_32(const Decoder::Instruction& inst, bool signed_value);
@@ -183,6 +190,26 @@ private:
 	void FloatTernary(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool accumulator,
 	                  bool mix);
 	void V_FREXP_MANT_F32(const Decoder::Instruction& inst);
+	struct FloatWords;
+	FloatWords ReadFloatWords(const Decoder::Operand& operand, IR::Type type);
+	FloatWords ReadBits(IR::Value value);
+	IR::U1     FloatWordsZero(const FloatWords& value);
+	IR::U32    FloatWordsExponent(const FloatWords& value, bool wide);
+	void WriteFloatWords(const Decoder::Instruction& inst, const FloatWords& value, IR::Type type);
+	IR::F64   Float64Constant(uint64_t bits);
+	IR::Value ScaleDivision(IR::Value value, IR::U1 up);
+	IR::F32   MulLegacy(IR::F32 lhs, IR::F32 rhs);
+	void      V_LDEXP_F16(const Decoder::Instruction& inst);
+	void      V_LDEXP_F64(const Decoder::Instruction& inst);
+	void      V_RSQ_F64(const Decoder::Instruction& inst);
+	void      V_FREXP_F64(const Decoder::Instruction& inst, bool mantissa);
+	void      V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa);
+	void      V_MUL_LEGACY(const Decoder::Instruction& inst, bool add, bool accumulator);
+	void      V_MULLIT_F32(const Decoder::Instruction& inst);
+	void      V_DIV_SCALE(const Decoder::Instruction& inst, IR::Type type);
+	void      V_DIV_FMAS(const Decoder::Instruction& inst, IR::Type type);
+	void      V_DIV_FIXUP(const Decoder::Instruction& inst, IR::Type type);
+	void      V_DOT2_F32_F16(const Decoder::Instruction& inst);
 	void V_DOT2C_F32_F16(const Decoder::Instruction& inst);
 	void V_CUBEID_F32(const Decoder::Instruction& inst);
 	void V_CUBESC_F32(const Decoder::Instruction& inst);
@@ -210,7 +237,15 @@ private:
 	void S_FF_I32_B64(const Decoder::Instruction& inst, bool find_zero, bool from_msb, bool sign);
 	void V_FFBH_32(const Decoder::Instruction& inst, bool sign);
 	void Integer24(const Decoder::Instruction& inst, bool sign, bool addend, bool high = false);
-	void V_MAD_U64_U32(const Decoder::Instruction& inst);
+	void V_MAD_64_32(const Decoder::Instruction& inst, bool sign);
+	void V_MAD_32_16(const Decoder::Instruction& inst, bool sign);
+	void WriteClampedMad(const Decoder::Instruction& inst, IR::U32 lhs, IR::U32 rhs, bool sign);
+	void V_ADD_SUB_NC(const Decoder::Instruction& inst, bool subtract, bool reverse, bool sign);
+	void V_SAD(const Decoder::Instruction& inst, uint32_t bits, uint32_t shift);
+	void V_LERP_U8(const Decoder::Instruction& inst);
+	void V_DOT_32(const Decoder::Instruction& inst, uint32_t bits, bool sign, bool accumulator);
+	void V_SWAP_B32(const Decoder::Instruction& inst);
+	IR::U32 SaturateSum16(IR::U32 value, bool sign);
 	void V_SAD_U32(const Decoder::Instruction& inst);
 	void V_MSAD_U8(const Decoder::Instruction& inst);
 	void S_BITSET_B32(const Decoder::Instruction& inst, bool set);
@@ -224,6 +259,8 @@ private:
 	void    S_BFM_B64(const Decoder::Instruction& inst);
 	void    S_BFE_U32(const Decoder::Instruction& inst, bool sign);
 	void    S_BFE_U64(const Decoder::Instruction& inst);
+	void    S_BFE_I64(const Decoder::Instruction& inst);
+	IR::U64 ReadI64(const Decoder::Operand& operand);
 	void    V_BFE_U32(const Decoder::Instruction& inst, bool sign);
 	void    V_BFI_B32(const Decoder::Instruction& inst);
 	void    S_BITCMP_B32(const Decoder::Instruction& inst, bool expected);
@@ -235,7 +272,8 @@ private:
 
 	void S_SUBVECTOR_LOOP(const Decoder::Instruction& inst, bool begin);
 	void S_SAVEEXEC(const Decoder::Instruction& inst, IR::ValueOpcode operation, bool negate_exec,
-	                bool negate_source, bool write_64);
+	                bool negate_source, bool write_64, bool negate_result = false,
+	                bool return_result = false);
 	void ADD_U32(const Decoder::Instruction& inst, bool vector, bool use_carry_in);
 	void SUB_U32(const Decoder::Instruction& inst, bool vector, bool reverse);
 	void SUBB_U32(const Decoder::Instruction& inst, bool vector, bool reverse);

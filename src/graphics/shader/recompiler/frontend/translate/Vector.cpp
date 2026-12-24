@@ -25,8 +25,18 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_PERMLANEX16_B32: V_PERMLANE16_B32(inst, true); return;
 
 		case O::V_CMP_F_I32:
+		case O::V_CMPX_F_I32:
+		case O::V_CMPX_F_U32:
+		case O::V_CMP_F_F16:
+		case O::V_CMPX_F_F16:
+		case O::V_CMPX_F_F32:
 		case O::V_CMP_F_U32: EmitCompareConstant(inst, false, false); return;
 		case O::V_CMP_T_I32:
+		case O::V_CMPX_T_I32:
+		case O::V_CMPX_T_U32:
+		case O::V_CMP_TRU_F16:
+		case O::V_CMPX_TRU_F16:
+		case O::V_CMPX_TRU_F32:
 		case O::V_CMP_T_U32: EmitCompareConstant(inst, true, false); return;
 		case O::V_CMP_EQ_U32:
 		case O::V_CMP_EQ_I32:
@@ -147,6 +157,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_GT_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::UGreaterThan32, false);
 			return;
+		case O::V_CMPX_GE_U16:
 		case O::V_CMP_GE_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::UGreaterThanEqual32, false);
 			return;
@@ -154,6 +165,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_LT_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThan32, false);
 			return;
+		case O::V_CMPX_LE_U16:
 		case O::V_CMP_LE_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThanEqual32, false);
 			return;
@@ -284,6 +296,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_EQ_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdEqual32, true);
 			return;
+		case O::V_CMPX_LG_F16:
 		case O::V_CMP_LG_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdNotEqual32, true);
 			return;
@@ -315,6 +328,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_NLE_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordGreaterThan32, true);
 			return;
+		case O::V_CMP_NLG_F16:
+		case O::V_CMPX_NLG_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordEqual32, true);
+			return;
 		case O::V_CMP_NEQ_F16:
 		case O::V_CMPX_NEQ_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordNotEqual32, true);
@@ -327,9 +344,14 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_O_F32: EmitFloatOrderedCompare(inst, true); return;
 		case O::V_CMP_U_F32:
 		case O::V_CMPX_U_F32: EmitFloatOrderedCompare(inst, false); return;
+		case O::V_CMP_O_F16:
+		case O::V_CMPX_O_F16: EmitFloatOrderedCompare(inst, true, IR::Type::F16); return;
+		case O::V_CMPX_U_F16:
 		case O::V_CMP_U_F16: EmitFloatOrderedCompare(inst, false, IR::Type::F16); return;
 		case O::V_CMP_CLASS_F32:
 		case O::V_CMPX_CLASS_F32: EmitFloatClassCompare(inst); return;
+		case O::V_CMP_CLASS_F64:
+		case O::V_CMPX_CLASS_F64: EmitFloat64ClassCompare(inst); return;
 		case O::V_CMP_CLASS_F16:
 		case O::V_CMPX_CLASS_F16: EmitFloatClassCompare(inst, true); return;
 
@@ -339,6 +361,22 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CVT_F32_UBYTE3: V_CVT_F32_UBYTE(inst, 3); return;
 		case O::V_CVT_F32_U32: V_CVT_F32_U32(inst); return;
 		case O::V_CVT_F32_I32: V_CVT_F32_I32(inst); return;
+		case O::V_CVT_I32_F64: V_CVT_32_F64(inst, true); return;
+		case O::V_CVT_U32_F64: V_CVT_32_F64(inst, false); return;
+		case O::V_CVT_NORM_I16_F16:
+			V_CVT_NORM_16_F16(inst, IR::ValueOpcode::PackSnorm2x16);
+			return;
+		case O::V_CVT_NORM_U16_F16:
+			V_CVT_NORM_16_F16(inst, IR::ValueOpcode::PackUnorm2x16);
+			return;
+		case O::V_CVT_PKNORM_I16_F16:
+			V_CVT_PKNORM_F16(inst, IR::ValueOpcode::PackSnorm2x16);
+			return;
+		case O::V_CVT_PKNORM_U16_F16:
+			V_CVT_PKNORM_F16(inst, IR::ValueOpcode::PackUnorm2x16);
+			return;
+		case O::V_SAT_PK_U8_I16: V_SAT_PK_U8_I16(inst); return;
+		case O::V_SWAP_B32: V_SWAP_B32(inst); return;
 		case O::V_CVT_F64_I32: return FloatUnary(inst, IR::ValueOpcode::ConvertF64S32);
 		case O::V_CVT_F32_F64: return FloatUnary(inst, IR::ValueOpcode::ConvertF32F64);
 		case O::V_CVT_F64_F32: return FloatUnary(inst, IR::ValueOpcode::ConvertF64F32);
@@ -373,10 +411,12 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			return Integer16Shift(inst, IR::ValueOpcode::ShiftRightLogical32, false);
 		case O::V_ASHRREV_I16:
 			return Integer16Shift(inst, IR::ValueOpcode::ShiftRightArithmetic32, true);
-		case O::V_ADD_NC_U16:
-		case O::V_ADD_NC_I16: return Integer16Binary(inst, IR::ValueOpcode::IAdd32, false);
-		case O::V_SUB_NC_U16:
-		case O::V_SUB_NC_I16: return Integer16Binary(inst, IR::ValueOpcode::ISub32, false);
+		case O::V_ADD_NC_U16: return Integer16Binary(inst, IR::ValueOpcode::IAdd32, false);
+		case O::V_ADD_NC_I16:
+			return Integer16Binary(inst, IR::ValueOpcode::IAdd32, inst.dst.clamp);
+		case O::V_SUB_NC_U16: return Integer16Binary(inst, IR::ValueOpcode::ISub32, false);
+		case O::V_SUB_NC_I16:
+			return Integer16Binary(inst, IR::ValueOpcode::ISub32, inst.dst.clamp);
 		case O::V_MUL_LO_U16: return Integer16Binary(inst, IR::ValueOpcode::IMul32, false);
 		case O::V_MAD_I16: return Integer16Mad(inst, true);
 		case O::V_MAD_U16: return Integer16Mad(inst, false);
@@ -401,8 +441,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_PK_MAD_U16: return PackedInteger16Mad(inst, false);
 		case O::V_PK_MUL_LO_U16: return PackedInteger16Binary(inst, IR::ValueOpcode::IMul32, false);
 		case O::V_PK_ADD_I16:
+			return PackedInteger16Binary(inst, IR::ValueOpcode::IAdd32, inst.dst.clamp);
 		case O::V_PK_ADD_U16: return PackedInteger16Binary(inst, IR::ValueOpcode::IAdd32, false);
 		case O::V_PK_SUB_I16:
+			return PackedInteger16Binary(inst, IR::ValueOpcode::ISub32, inst.dst.clamp);
 		case O::V_PK_SUB_U16: return PackedInteger16Binary(inst, IR::ValueOpcode::ISub32, false);
 		case O::V_PK_MAX_I16: return PackedInteger16Binary(inst, IR::ValueOpcode::SMax32, true);
 		case O::V_PK_MIN_I16: return PackedInteger16Binary(inst, IR::ValueOpcode::SMin32, true);
@@ -428,6 +470,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_FMA_F16: return Float16Ternary(inst, IR::ValueOpcode::FPFma32, false, false);
 		case O::V_MAD_MIXLO_F16:
 		case O::V_MAD_MIXHI_F16: return Float16Ternary(inst, IR::ValueOpcode::FPFma32, false, true);
+		case O::V_LDEXP_F16: return V_LDEXP_F16(inst);
+		case O::V_DIV_FIXUP_F16: return V_DIV_FIXUP(inst, IR::Type::F16);
+		case O::V_FREXP_EXP_I16_F16: return V_FREXP_F16(inst, false);
+		case O::V_FREXP_MANT_F16: return V_FREXP_F16(inst, true);
 		case O::V_RCP_F16: return Float16Unary(inst, IR::ValueOpcode::FPRecip32, false);
 		case O::V_SQRT_F16: return Float16Unary(inst, IR::ValueOpcode::FPSqrt, true);
 		case O::V_RSQ_F16: return Float16Unary(inst, IR::ValueOpcode::FPRecipSqrt32, true);
@@ -445,6 +491,22 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_MED3_F16: return Float16Ternary(inst, IR::ValueOpcode::FPMedTri32, false, false);
 
 		case O::V_FREXP_MANT_F32: return V_FREXP_MANT_F32(inst);
+		case O::V_FREXP_EXP_I32_F64: return V_FREXP_F64(inst, false);
+		case O::V_FREXP_MANT_F64: return V_FREXP_F64(inst, true);
+		case O::V_RNDNE_F64: return FloatUnary(inst, IR::ValueOpcode::FPRoundEven64);
+		case O::V_SQRT_F64: return FloatUnary(inst, IR::ValueOpcode::FPSqrt64);
+		case O::V_RSQ_F64: return V_RSQ_F64(inst);
+		case O::V_LDEXP_F64: return V_LDEXP_F64(inst);
+		case O::V_MUL_LEGACY_F32: return V_MUL_LEGACY(inst, false, false);
+		case O::V_MAC_LEGACY_F32: return V_MUL_LEGACY(inst, true, true);
+		case O::V_MAD_LEGACY_F32: return V_MUL_LEGACY(inst, true, false);
+		case O::V_MULLIT_F32: return V_MULLIT_F32(inst);
+		case O::V_DIV_SCALE_F32: return V_DIV_SCALE(inst, IR::Type::F32);
+		case O::V_DIV_SCALE_F64: return V_DIV_SCALE(inst, IR::Type::F64);
+		case O::V_DIV_FMAS_F32: return V_DIV_FMAS(inst, IR::Type::F32);
+		case O::V_DIV_FMAS_F64: return V_DIV_FMAS(inst, IR::Type::F64);
+		case O::V_DIV_FIXUP_F32: return V_DIV_FIXUP(inst, IR::Type::F32);
+		case O::V_DIV_FIXUP_F64: return V_DIV_FIXUP(inst, IR::Type::F64);
 		case O::V_RCP_F32: return FloatUnary(inst, IR::ValueOpcode::FPRecip32);
 		case O::V_RCP_F64: return FloatUnary(inst, IR::ValueOpcode::FPRecip64);
 		case O::V_RCP_IFLAG_F32: return FloatUnary(inst, IR::ValueOpcode::FPRecipIFlag32);
@@ -499,12 +561,11 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			return SimpleInteger(inst, IR::ValueOpcode::UMulHi, IR::Type::U32, false, false, false);
 		case O::V_MUL_HI_I32:
 			return SimpleInteger(inst, IR::ValueOpcode::SMulHi, IR::Type::U32, false, false, false);
-		case O::V_ADD_NC_U32:
-			return SimpleInteger(inst, IR::ValueOpcode::IAdd32, IR::Type::U32, false, false, false);
-		case O::V_SUB_NC_U32:
-			return SimpleInteger(inst, IR::ValueOpcode::ISub32, IR::Type::U32, false, false, false);
-		case O::V_SUBREV_NC_U32:
-			return SimpleInteger(inst, IR::ValueOpcode::ISub32, IR::Type::U32, true, false, false);
+		case O::V_ADD_NC_U32: return V_ADD_SUB_NC(inst, false, false, false);
+		case O::V_SUB_NC_U32: return V_ADD_SUB_NC(inst, true, false, false);
+		case O::V_SUBREV_NC_U32: return V_ADD_SUB_NC(inst, true, true, false);
+		case O::V_ADD_NC_I32: return V_ADD_SUB_NC(inst, false, false, true);
+		case O::V_SUB_NC_I32: return V_ADD_SUB_NC(inst, true, false, true);
 		case O::V_MIN_I32:
 			return SimpleInteger(inst, IR::ValueOpcode::SMin32, IR::Type::U32, false, false, false);
 		case O::V_MAX_I32:
@@ -594,7 +655,22 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_MUL_U32_U24: return Integer24(inst, false, false);
 		case O::V_MUL_HI_I32_I24: return Integer24(inst, true, false, true);
 		case O::V_MUL_HI_U32_U24: return Integer24(inst, false, false, true);
-		case O::V_MAD_U64_U32: return V_MAD_U64_U32(inst);
+		case O::V_MAD_U64_U32: return V_MAD_64_32(inst, false);
+		case O::V_MAD_I64_I32: return V_MAD_64_32(inst, true);
+		case O::V_MAD_U32_U16: return V_MAD_32_16(inst, false);
+		case O::V_MAD_I32_I16: return V_MAD_32_16(inst, true);
+		case O::V_SAD_U8: return V_SAD(inst, 8u, 0u);
+		case O::V_SAD_HI_U8: return V_SAD(inst, 8u, 16u);
+		case O::V_SAD_U16: return V_SAD(inst, 16u, 0u);
+		case O::V_LERP_U8: return V_LERP_U8(inst);
+		case O::V_DOT4C_I32_I8: return V_DOT_32(inst, 8u, true, true);
+		case O::V_DOT2_F32_F16: return V_DOT2_F32_F16(inst);
+		case O::V_DOT2_I32_I16: return V_DOT_32(inst, 16u, true, false);
+		case O::V_DOT2_U32_U16: return V_DOT_32(inst, 16u, false, false);
+		case O::V_DOT4_I32_I8: return V_DOT_32(inst, 8u, true, false);
+		case O::V_DOT4_U32_U8: return V_DOT_32(inst, 8u, false, false);
+		case O::V_DOT8_I32_I4: return V_DOT_32(inst, 4u, true, false);
+		case O::V_DOT8_U32_U4: return V_DOT_32(inst, 4u, false, false);
 		case O::V_SAD_U32: return V_SAD_U32(inst);
 		case O::V_MSAD_U8: return V_MSAD_U8(inst);
 		case O::V_ADD3_U32: return Integer3(inst, IR::ValueOpcode::IAdd32, IR::ValueOpcode::IAdd32);
