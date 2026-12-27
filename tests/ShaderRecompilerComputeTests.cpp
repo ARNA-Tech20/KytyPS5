@@ -105,6 +105,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <ranges>
 #include <semaphore>
 #include <set>
