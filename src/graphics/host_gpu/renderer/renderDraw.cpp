@@ -1459,6 +1459,7 @@ bool RenderExecutor::EmitDrawIndex(CommandBuffer& buffer, const DrawIndexArgs& a
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
 	}
 	ResetBindings();
+	m_context.GetBufferCache().GetAddressWrites().End();
 	return emit.has_value();
 }
 
@@ -1541,6 +1542,7 @@ bool RenderExecutor::EmitDrawAuto(CommandBuffer& buffer, const DrawAutoArgs& arg
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
 	ResetBindings();
+	m_context.GetBufferCache().GetAddressWrites().End();
 	return emit.has_value();
 }
 

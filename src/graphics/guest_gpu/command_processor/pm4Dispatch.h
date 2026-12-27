@@ -25,6 +25,7 @@ extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>  g_cp_op_custom_func;
 // Draw, state and command-buffer control packets keep the draw window; every other packet may
 // write guest memory or tell the guest CPU that earlier work ran.
 extern const std::array<bool, 256>                        g_cp_op_keeps_draw_window;
+extern const std::array<bool, 256>                        g_cp_op_required;
 
 uint32_t HwShSetPsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
 uint32_t HwShSetGsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
@@ -35,6 +36,9 @@ uint32_t HwShIgnoreUserAccumulator(CommandProcessor&, uint32_t, uint32_t, const 
 uint32_t HwShSetCsRegisters(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
 
 uint32_t CpOpNop(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+uint32_t CpOpIgnore(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+uint32_t CpOpAtomicMem(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+uint32_t CpOpCpDma(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpContextState(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpSetBase(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpClearState(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);

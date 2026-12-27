@@ -114,6 +114,11 @@ private:
 	void DS_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool returns_value);
 	void FLAT_LOAD(const Decoder::Instruction& inst);
 	void FLAT_STORE(const Decoder::Instruction& inst);
+	void      FLAT_ATOMIC(const Decoder::Instruction& inst);
+	void      GLOBAL_ADDTID(const Decoder::Instruction& inst, bool store);
+	void      DS_ATOMIC_OP64(const Decoder::Instruction& inst, IR::AtomicOp operation,
+	                         bool returns_value);
+	void      DS_CONDXCHG32(const Decoder::Instruction& inst);
 	void IMAGE_GET_RESINFO(const Decoder::Instruction& inst);
 	void IMAGE_GET_LOD(const Decoder::Instruction& inst);
 	void IMAGE_LOAD(const Decoder::Instruction& inst);
@@ -201,6 +206,8 @@ private:
 	IR::F32   MulLegacy(IR::F32 lhs, IR::F32 rhs);
 	void      V_LDEXP_F16(const Decoder::Instruction& inst);
 	void      V_LDEXP_F64(const Decoder::Instruction& inst);
+	IR::F64    ScaleF64(IR::F64 value, IR::U32 exponent);
+	void       V_TRIG_PREOP_F64(const Decoder::Instruction& inst);
 	void      V_RSQ_F64(const Decoder::Instruction& inst);
 	void      V_FREXP_F64(const Decoder::Instruction& inst, bool mantissa);
 	void      V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa);
@@ -248,6 +255,7 @@ private:
 	IR::U32 SaturateSum16(IR::U32 value, bool sign);
 	void V_SAD_U32(const Decoder::Instruction& inst);
 	void V_MSAD_U8(const Decoder::Instruction& inst);
+	void       V_QSAD(const Decoder::Instruction& inst, bool masked, bool packed);
 	void S_BITSET_B32(const Decoder::Instruction& inst, bool set);
 	void S_BITSET_B64(const Decoder::Instruction& inst, bool set);
 	void V_BCNT_U32_B32(const Decoder::Instruction& inst);
@@ -294,8 +302,12 @@ private:
 	void MOV_B32(const Decoder::Instruction& inst, bool apply_float_modifiers);
 	void S_MOV_B64(const Decoder::Instruction& inst);
 	void S_WQM(const Decoder::Instruction& inst, bool wide);
+	IR::U32 ReadIndexedVgpr(uint32_t base, IR::U32 index);
+	void    WriteIndexedVgpr(uint32_t base, IR::U32 index, IR::U32 value);
 	void V_MOVRELS_B32(const Decoder::Instruction& inst);
 	void V_MOVRELD_B32(const Decoder::Instruction& inst);
+	void    V_MOVRELSD(const Decoder::Instruction& inst, bool two_indices, bool swap);
+	void    S_MOVREL(const Decoder::Instruction& inst);
 	void V_READFIRSTLANE_B32(const Decoder::Instruction& inst);
 	void V_READLANE_B32(const Decoder::Instruction& inst);
 	void V_WRITELANE_B32(const Decoder::Instruction& inst);

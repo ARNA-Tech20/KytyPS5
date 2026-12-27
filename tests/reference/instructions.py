@@ -515,6 +515,81 @@ for k,n in enumerate(('x','xy','xyz','xyzw')):
         w=[Hh(i[2:4],j) if j<=k else 0 for j in range(4)]
         return (o[0],o[1],(w[0]|w[1]<<16,w[2]|w[3]<<16))
     bf('tbuffer_store_format_d16_%s uint'%n,'tbuffer_store_format_d16_%s %s, off, s[48:51], 0 format:[BUF_FMT_16_16_16_16_UINT] offset:{T}'%(n,r.replace('10:11','3:4').replace('v10','v3')),'iiiiii',st)
+# 64-bit minima and maxima on bits: a buffer keeps what it has unless the operand is better; LDS
+# prefers numbers to NaN and quiets a signaling one.
+isn=lambda q:(q&(X>>1))>0x7ff<<52
+key=lambda q:(X-q) if q>>63 else q|1<<63
+def bmin(mx): return lambda a,b:a if isn(a) or isn(b) or not(a&(X>>1)|b&(X>>1)) else b if (key(b)>key(a) if mx else key(b)<key(a)) else a
+def lmin(mx):
+    def r(a,b):
+        Q=1<<51
+        if isn(a) and not a&Q: return a|Q
+        if isn(b) and not b&Q: return b|Q
+        if isn(b): return a
+        if isn(a): return b
+        return b if (key(b)>key(a) if mx else key(b)<=key(a)) else a
+    return r
+D3={'rsub_u64':lambda a,i:v2(i)-a,'inc_u64':lambda a,i:0 if a>=v2(i) else a+1,'dec_u64':lambda a,i:v2(i) if a==0 or a>v2(i) else a-1,'mskor_b64':lambda a,i:(a&~v2(i))|v4(i),'cmpst_f64':lambda a,i:v4(i) if a==v2(i) else a,'min_f64':lambda a,i:lmin(0)(a,v2(i)),'max_f64':lambda a,i:lmin(1)(a,v2(i))}
+for n,fn in D3.items():
+    ex=', v[5:6]' if n[:5] in('cmpst','mskor') else ''; p,q=n.split('_'); t='ddii' if n[1:]!='' and n[:3] in('min','max') else 'iiiiii'
+    ds('ds_'+n,'ds_%s v7, v[3:4]%s offset:8'%(n,ex),t,A(lambda a,i,fn=fn:fn(a,i)&X,1,0))
+    ds('ds_%s_rtn_%s'%(p,q),'ds_%s_rtn_%s v[10:11], v7, v[3:4]%s offset:8'%(p,q,ex),t,A(lambda a,i,fn=fn:fn(a,i)&X,1,1))
+ds('ds_wrap_rtn_b32','ds_wrap_rtn_b32 v10, v7, v3, v5 offset:8','iiiiii',A(lambda a,i:a-i[2] if a>=i[2] else a+i[4],0,1))
+ds('ds_wrxchg2_rtn_b64','ds_write_b64 v7, v[5:6] offset:16@ds_wrxchg2_rtn_b64 v[14:17], v7, v[3:4], v[1:2] offset0:1 offset1:2@ds_read_b64 v[18:19], v7 offset:16@v_xor_b32 v10, v14, v16@v_xor_b32 v11, v15, v17@v_xor_b32 v10, v10, v18@v_xor_b32 v11, v11, v19','iiiiii',lambda i,o:(i[4],i[5],(i[2],i[3])))
+ds('ds_wrxchg2st64_rtn_b64','v_mov_b32 v20, 24@ds_write_b64 v20, v[5:6] offset:512@ds_wrxchg2st64_rtn_b64 v[14:17], v20, v[3:4], v[1:2] offset0:0 offset1:1@ds_read_b64 v[18:19], v20 offset:512@v_xor_b32 v10, v16, v18@v_xor_b32 v11, v17, v19','iiiiii',lambda i,o:(i[4]^i[0],i[5]^i[1],(i[2],i[3])))
+cx=lambda a,d:d&0x7fffffff if d>>31 else a
+ds('ds_condxchg32_rtn_b64','ds_condxchg32_rtn_b64 v[10:11], v7, v[3:4] offset:8','iiiiii',lambda i,o:(i[0],i[1],(cx(i[0],i[2]),cx(i[1],i[3]))))
+ds('ds_nop','ds_nop','iiiiii',lambda i,o:(o[0],o[1],(i[0],i[1])))
+for g in(0,1): bf('buffer_atomic_csub glc'+' '*g,'v_mov_b32 v10, v3@buffer_atomic_csub v10, off, s[48:51], 0 offset:{T} glc','iiiiii',lambda i,o:(i[0],o[1],(max(i[0]-i[2],0),i[1])))
+for n,fn,t in(('inc',lambda a,i:0 if a>=v2(i) else a+1,'iiiiii'),('dec',lambda a,i:v2(i) if a==0 or a>v2(i) else a-1,'iiiiii'),('fcmpswap',lambda a,i:v2(i) if a==v4(i) else a,'iiiiii'),('fmin',lambda a,i:bmin(0)(a,v2(i)),'ddii'),('fmax',lambda a,i:bmin(1)(a,v2(i)),'ddii')):
+    d='v[14:17]' if 'cmp' in n else 'v[14:15]'; k='v_mov_b32 v14, v3@v_mov_b32 v15, v4@v_mov_b32 v16, v5@v_mov_b32 v17, v6@'
+    for g in(0,1): bf('buffer_atomic_%s_x2%s'%(n,' cmpst' if 'cmp' in n else '')+' glc'*g,k+'buffer_atomic_%s_x2 %s, off, s[48:51], 0 offset:{T}'%(n,d)+' glc'*g+'@v_mov_b32 v10, v14@v_mov_b32 v11, v15',t,(lambda i,o,fn=fn,g=g:((i[0],i[1]) if g else (i[2],i[3]))+(sp64(fn(u64(*i[:2]),i)),)))
+# sums of byte differences over a window
+def sads(i,mask):
+    w=u64(i[0],i[1]); r=[]
+    for k in range(4):
+        x=w>>(8*k); r.append(sum(abs(((x>>b)&255)-((i[2]>>b)&255)) for b in(0,8,16,24) if not mask or (i[2]>>b)&255))
+    return r
+def qs(mask): return lambda i,o:(lambda s:sp64(sum((((i[4+k//2]>>(16*(k&1)))+s[k])&0xffff)<<(16*k) for k in range(4))))(sads(i,mask))
+case('v_qsad_pk_u16_u8','v_qsad_pk_u16_u8 v[10:11], v[1:2], v3, v[5:6]','iiiiii',qs(0)); case('v_mqsad_pk_u16_u8','v_and_b32 v3, 0xff00ffff, v3@v_mqsad_pk_u16_u8 v[10:11], v[1:2], v3, v[5:6]','iiiiii',lambda i,o:qs(1)(i[:2]+[i[2]&0xff00ffff]+i[3:],o))
+def mqu(i,o):
+    s=sads(i,1); a=(i[3],i[4],i[5],o[0]); r=[(x+y)&M for x,y in zip(s,a)]
+    return (r[0],r[1],(r[2],r[3]))
+case('v_mqsad_u32_u8','v_mov_b32 v20, v4@v_mov_b32 v21, v5@v_mov_b32 v22, v6@v_mov_b32 v23, v8@v_mqsad_u32_u8 v[16:19], v[1:2], v3, v[20:23]@v_mov_b32 v10, v16@v_mov_b32 v11, v17@v_mov_b32 v12, v18@v_mov_b32 v13, v19','iiiiii',mqu,'m')
+def two_by_pi(bits): # floor(2 / pi * 2^bits), with Machin's formula
+    n=bits+64; at=lambda k:sum((-1)**j*((1<<n)//((2*j+1)*k**(2*j+1))) for j in range(0,n//4))
+    pi=4*(4*at(5)-at(239)); return (2<<(bits+n))//pi
+TP=two_by_pi(1300)
+def preop(i,o):
+    e=(i[1]>>20)&2047; sh=(i[2]&31)*53+max(e-1077,0)
+    if sh>1100: return None
+    v=(TP>>(1300-sh-53))&((1<<53)-1); return b64(math.ldexp(v,-53-sh+(128 if e>=1968 else 0)))
+def preop_row(i,o): r=preop(i,o); return r if r else (None,None)
+case('v_trig_preop_f64','v_trig_preop_f64 v[10:11], v[1:2], v3','dc',lambda i,o:preop_row([i[0],i[1],i[2]&3],o),'u'); C[-1]=(C[-1][0],['v_and_b32 v3, 3, v3']+C[-1][1])+C[-1][2:]
+case('v_trig_preop_f64 large','v_trig_preop_f64 v[10:11], v[1:2], v3','ic',lambda i,o:preop_row([0,0x7a100000|(i[0]&0x3fffff),(i[1]&3)],o),'u'); C[-1]=(C[-1][0],['v_and_b32 v3, 3, v2','v_and_b32 v2, 0x3fffff, v1','v_or_b32 v2, 0x7a100000, v2','v_mov_b32 v1, 0']+C[-1][1])+C[-1][2:]
+# registers picked by M0
+def mix(v): return (v[0]*1+v[1]*3+v[2]*5+v[3]*7)&M
+PRE4='s_mov_b32 s12, 0x11111111@s_mov_b32 s13, 0x22222222@s_mov_b32 s14, 0x33333333@s_mov_b32 s15, 0x44444444@'
+P4=[0x11111111,0x22222222,0x33333333,0x44444444]
+MIX='@s_mul_i32 s13, s13, 3@s_mul_i32 s14, s14, 5@s_mul_i32 s15, s15, 7@s_add_u32 s10, s12, s13@s_add_u32 s10, s10, s14@s_add_u32 s10, s10, s15@s_cmp_eq_u32 0, 1'
+sc('s_movrels_b32','s_and_b32 m0, s9, 3@s_movrels_b32 s10, s4@s_cmp_eq_u32 0, 1','iiiiii',lambda i,o:(i[i[5]&3],o[1],0))
+sc('s_movrels_b64','s_and_b32 m0, s9, 2@s_movrels_b64 s[10:11], s[4:5]@s_cmp_eq_u32 0, 1','iiiiii',lambda i,o:(i[i[5]&2],i[(i[5]&2)+1],0))
+sc('s_movrels_b32 constant','s_mov_b32 m0, 3@s_movrels_b32 s10, s5@s_cmp_eq_u32 0, 1','iiiiii',lambda i,o:(i[4],o[1],0))
+def put(i,vals,at): v=list(P4); v[at:at+len(vals)]=vals; return v
+sc('s_movreld_b32',PRE4+'s_and_b32 m0, s9, 3@s_movreld_b32 s12, s4'+MIX,'iiiiii',lambda i,o:(mix(put(i,[i[0]],i[5]&3)),o[1],0))
+sc('s_movreld_b64',PRE4+'s_and_b32 m0, s9, 2@s_movreld_b64 s[12:13], s[4:5]'+MIX,'iiiiii',lambda i,o:(mix(put(i,i[:2],i[5]&2)),o[1],0))
+sc('s_movreld_b32 constant',PRE4+'s_mov_b32 m0, 2@s_movreld_b32 s12, s4'+MIX,'iiiiii',lambda i,o:(mix(put(i,[i[0]],2)),o[1],0))
+sc('s_movrelsd_2_b32',PRE4+'s_and_b32 m0, s9, 0x30003@s_movrelsd_2_b32 s12, s4'+MIX,'iiiiii',lambda i,o:(mix(put(i,[i[i[5]&3]],(i[5]>>16)&3)),o[1],0))
+VP='v_mov_b32 v16, 0x11111111@v_mov_b32 v17, 0x22222222@v_mov_b32 v18, 0x33333333@v_mov_b32 v19, 0x44444444@v_readfirstlane_b32 s9, v6@'
+VM='@v_mul_lo_u32 v17, v17, 3@v_mul_lo_u32 v18, v18, 5@v_mul_lo_u32 v19, v19, 7@v_add_nc_u32 v10, v16, v17@v_add_nc_u32 v10, v10, v18@v_add_nc_u32 v10, v10, v19'
+VS='@v_mul_lo_u32 v2, v2, 3@v_mul_lo_u32 v3, v3, 5@v_mul_lo_u32 v4, v4, 7@v_add_nc_u32 v11, v1, v2@v_add_nc_u32 v11, v11, v3@v_add_nc_u32 v11, v11, v4'
+case('v_movrelsd_b32',VP+'s_and_b32 m0, s9, 3@v_movrelsd_b32_e32 v16, v1'+VM,'iiiiii',lambda i,o:(mix(put(i,[i[i[5]&3]],i[5]&3)),))
+case('v_movrelsd_2_b32',VP+'s_and_b32 m0, s9, 0x30003@v_movrelsd_2_b32_e32 v16, v1'+VM,'iiiiii',lambda i,o:(mix(put(i,[i[i[5]&3]],(i[5]>>16)&3)),))
+def swaprel(i,o):
+    a,b=i[5]&3,(i[5]>>16)&3; src=list(i[:4]); dst=list(P4); src[a],dst[b]=dst[b],src[a]
+    return (mix(dst),mix(src))
+case('v_swaprel_b32',VP+'s_and_b32 m0, s9, 0x30003@v_swaprel_b32 v16, v1'+VM+VS,'iiiiii',swaprel)
+sc('no effect','s_gl1_inv@s_atc_probe 4, s[4:5], 0@s_version 3@s_cmp_eq_u32 0, 1','iiiiii',lambda i,o:(o[0],o[1],0))
 ROWS=20
 def asm(lines,cpu):
     raw=[l.split('#') for l in lines]

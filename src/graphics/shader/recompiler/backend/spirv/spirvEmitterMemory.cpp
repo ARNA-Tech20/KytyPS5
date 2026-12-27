@@ -167,6 +167,13 @@ uint32_t FaultElementPointer(EmitterState& state, uint32_t index) {
 	return pointer;
 }
 
+uint32_t AddressWriteElementPointer(EmitterState& state, uint32_t index) {
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+	                          state.address_writes_variable, ConstantU32(state, 0), index);
+	return pointer;
+}
+
 void RecordBdaFault(EmitterState& state, uint32_t page) {
 	const auto word =
 	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), page, ConstantU32(state, 5));
@@ -250,6 +257,46 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 		return bits == 32u ? merged
 		                   : Binary(state, spv::OpBitwiseAnd, TypeU32(state), merged,
 		                            ConstantU32(state, bits == 8u ? 0xffu : 0xffffu));
+	});
+}
+
+// Stores 8, 16 or 32 bits at any byte address, as the bits of one or two dwords.
+void StoreBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits,
+              uint32_t data) {
+	auto& state = ctx.state;
+	EmitIfCondition(state, active, [&]() {
+		const auto type  = TypeU32(state);
+		const auto store = [&](uint32_t dword, uint32_t mask, uint32_t value) {
+			state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state),
+			                          state.builder.AllocateId(), state.store_guest_function, dword,
+			                          mask, value);
+		};
+		const auto mask = ConstantU32(state, bits == 32u ? ~0u : (1u << bits) - 1u);
+		if (bits != 32u) {
+			data = Binary(state, spv::OpBitwiseAnd, type, data, mask);
+		}
+		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), address,
+		                            ConstantU64(state, ~uint64_t {3}));
+		const auto byte =
+		    Binary(state, spv::OpBitwiseAnd, type, Unary(state, spv::OpUConvert, type, address),
+		           ConstantU32(state, 3));
+		const auto shift =
+		    Binary(state, spv::OpShiftLeftLogical, type, byte, ConstantU32(state, 3));
+		store(aligned, Binary(state, spv::OpShiftLeftLogical, type, mask, shift),
+		      Binary(state, spv::OpShiftLeftLogical, type, data, shift));
+		if (bits == 8u) {
+			return;
+		}
+		const auto crosses =
+		    Binary(state, bits == 16u ? spv::OpUGreaterThan : spv::OpINotEqual, TypeBool(state),
+		           byte, ConstantU32(state, bits == 16u ? 2u : 0u));
+		EmitIfCondition(state, crosses, [&]() {
+			const auto upper = Binary(state, spv::OpISub, type, ConstantU32(state, 32), shift);
+			store(Binary(state, spv::OpIAdd, TypeU64(state), aligned,
+			             ConstantU64(state, sizeof(uint32_t))),
+			      Binary(state, spv::OpShiftRightLogical, type, mask, upper),
+			      Binary(state, spv::OpShiftRightLogical, type, data, upper));
+		});
 	});
 }
 
@@ -664,6 +711,26 @@ uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
 			    return operation(EmitMemoryElementPointer(ctx.state, resource, index));
 		    });
 	});
+}
+
+template <typename Fn>
+uint32_t EmitBufferAccess64(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                            Fn&& operation) {
+	auto& state = ctx.state;
+	return EmitValueOrDefaultIfCondition(
+	    state, ctx.Arg(inst, inst.NumArgs() - 1), TypeU64(state), ConstantU64(state, 0), [&]() {
+		    const auto resource =
+		        PrepareStorageBufferResourceAccess(state, mem, state.storage_buffers[3]);
+		    const auto byte_address = ByteAddress(ctx, inst, mem);
+		    const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte_address,
+		                              ConstantU32(state, 3u));
+		    return EmitValueOrDefaultIfCondition(
+		        state, EmitMemoryElementInBounds(state, resource, index), TypeU64(state),
+		        ConstantU64(state, 0), [&]() {
+			        return operation(EmitStorageBufferElementPointer(
+			            state, resource, index, TypeStorageBufferElementPointer(state, 64)));
+		        });
+	    });
 }
 
 template <typename Fn>
@@ -1451,6 +1518,278 @@ void DefineGetBdaPointer(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunctionEnd);
 }
 
+namespace {
+
+struct GuestPage {
+	uint32_t valid = 0; // Whether the address has a page.
+	uint32_t index = 0; // As in BufferCache::PageIndex.
+	uint32_t word  = 0; // The element of the address-writes buffer that holds the page's bit.
+};
+
+GuestPage EmitGuestPage(EmitterState& state, uint32_t address) {
+	const auto type    = TypeU32(state);
+	const auto boolean = TypeBool(state);
+	const auto low =
+	    Binary(state, spv::OpULessThan, boolean, address, ConstantU64(state, LOWER_ADDRESS_SIZE));
+	const auto upper    = Binary(state, spv::OpISub, TypeU64(state), address,
+	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
+	const auto extended = Binary(state, spv::OpULessThan, boolean, upper,
+	                             ConstantU64(state, LibKernel::Memory::kExtendedMemorySize));
+	const auto packed   = Select(
+        state, TypeU64(state), low, address,
+        Binary(state, spv::OpIAdd, TypeU64(state), upper, ConstantU64(state, LOWER_ADDRESS_SIZE)));
+	const auto page = Unary(state, spv::OpUConvert, type,
+	                        Binary(state, spv::OpShiftRightLogical, TypeU64(state), packed,
+	                               ConstantU32(state, BufferCache::CACHING_PAGEBITS)));
+	return {Binary(state, spv::OpLogicalOr, boolean, low, extended), page,
+	        Binary(state, spv::OpIAdd, type,
+	               Binary(state, spv::OpShiftRightLogical, type, page, ConstantU32(state, 5)),
+	               ConstantU32(state, AddressWrites::PAGES_DWORD))};
+}
+
+// Puts a store on the list of AddressWrites.
+void EmitListStore(EmitterState& state, uint32_t address, uint32_t mask, uint32_t value) {
+	const auto type  = TypeU32(state);
+	const auto entry = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpAtomicIAdd, type, entry, AddressWriteElementPointer(state, ConstantU32(state, 0)),
+	    ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
+	    ConstantU32(state, 1));
+	const auto fits = Binary(state, spv::OpULessThan, TypeBool(state), entry,
+	                         ConstantU32(state, AddressWrites::MAX_STORES));
+	EmitIfCondition(state, fits, [&]() {
+		const auto first =
+		    Binary(state, spv::OpIAdd, type,
+		           Binary(state, spv::OpShiftLeftLogical, type, entry, ConstantU32(state, 2)),
+		           ConstantU32(state, AddressWrites::STORES_DWORD));
+		const std::array dwords {Unary(state, spv::OpUConvert, type, address),
+		                         Unary(state, spv::OpUConvert, type,
+		                               Binary(state, spv::OpShiftRightLogical, TypeU64(state),
+		                                      address, ConstantU32(state, 32))),
+		                         mask, value};
+		for (uint32_t i = 0; i < dwords.size(); i++) {
+			state.builder.AddFunction(
+			    spv::OpStore,
+			    AddressWriteElementPointer(state, i == 0u ? first
+			                                              : Binary(state, spv::OpIAdd, type, first,
+			                                                       ConstantU32(state, i))),
+			    dwords[i]);
+		}
+	});
+}
+
+uint32_t EmitPageBit(EmitterState& state, const GuestPage& page, uint32_t bits) {
+	const auto type = TypeU32(state);
+	return Binary(
+	    state, spv::OpBitwiseAnd, type,
+	    Binary(state, spv::OpShiftRightLogical, type, bits,
+	           Binary(state, spv::OpBitwiseAnd, type, page.index, ConstantU32(state, 31))),
+	    ConstantU32(state, 1));
+}
+
+} // namespace
+
+// ArnaSX: stores the bits of `mask` in one guest dword, or puts them on the list of AddressWrites
+// when the page is not open for writing.
+void DefineStoreGuestDword(EmitterState& state) {
+	if (state.address_writes_variable == 0u) {
+		return;
+	}
+	const auto type      = TypeU32(state);
+	const auto boolean   = TypeBool(state);
+	const auto void_type = TypeVoid(state);
+	const auto signature =
+	    state.builder.Type(spv::OpTypeFunction, void_type, TypeU64(state), type, type);
+	state.store_guest_function = state.builder.AllocateId();
+	const auto address         = state.builder.AllocateId();
+	const auto mask            = state.builder.AllocateId();
+	const auto value           = state.builder.AllocateId();
+	state.builder.AddName(state.store_guest_function, "store_guest_dword");
+	state.builder.AddFunction(spv::OpFunction, void_type, state.store_guest_function,
+	                          spv::FunctionControlMaskNone, signature);
+	state.builder.AddFunction(spv::OpFunctionParameter, TypeU64(state), address);
+	state.builder.AddFunction(spv::OpFunctionParameter, type, mask);
+	state.builder.AddFunction(spv::OpFunctionParameter, type, value);
+	EmitLabel(state, state.builder.AllocateId());
+
+	const auto page = EmitGuestPage(state, address);
+	EmitIfCondition(state, page.valid, [&]() {
+		const auto bits = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, type, bits,
+		                          AddressWriteElementPointer(state, page.word));
+		const auto bit     = EmitPageBit(state, page, bits);
+		const auto is_open = Binary(state, spv::OpINotEqual, boolean, bit, ConstantU32(state, 0));
+		EmitIfCondition(state, is_open, [&]() {
+			const auto device = GetBdaPointer(state, address);
+			const auto backed =
+			    Binary(state, spv::OpINotEqual, boolean, device, ConstantU64(state, 0));
+			EmitIfCondition(state, backed, [&]() {
+				const auto pointer = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+				                          pointer, device);
+				const auto whole =
+				    Binary(state, spv::OpIEqual, boolean, mask, ConstantU32(state, ~0u));
+				EmitIfCondition(state, whole, [&]() {
+					state.builder.AddFunction(spv::OpStore, pointer, value,
+					                          spv::MemoryAccessAlignedMask,
+					                          static_cast<uint32_t>(sizeof(uint32_t)));
+				});
+				EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, whole), [&]() {
+					// Neighbouring bytes belong to other invocations.
+					const auto scope = ConstantU32(state, spv::ScopeDevice);
+					const auto none  = ConstantU32(state, spv::MemorySemanticsMaskNone);
+					state.builder.AddFunction(spv::OpAtomicAnd, type, state.builder.AllocateId(),
+					                          pointer, scope, none,
+					                          Unary(state, spv::OpNot, type, mask));
+					state.builder.AddFunction(spv::OpAtomicOr, type, state.builder.AllocateId(),
+					                          pointer, scope, none, value);
+				});
+			});
+		});
+		EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, is_open),
+		                [&]() { EmitListStore(state, address, mask, value); });
+	});
+	state.builder.AddFunction(spv::OpReturn);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
+// ArnaSX: the device address of guest memory an atomic operation is about to change, zero where
+// there is none. Atomics return what they find, so they cannot wait on the list: the first one in a
+// page that is not open opens it, and an entry without bits tells AddressWrites.
+void DefineOpenGuestPage(EmitterState& state) {
+	if (state.address_writes_variable == 0u ||
+	    std::ranges::none_of(state.program.blocks, [](const IR::Block* block) {
+		    return std::ranges::any_of(*block, [](const IR::Inst& inst) {
+			    return inst.GetOpcode() == IR::ValueOpcode::AddressAtomicU32 ||
+			           inst.GetOpcode() == IR::ValueOpcode::AddressAtomicU64;
+		    });
+	    })) {
+		return;
+	}
+	const auto type      = TypeU32(state);
+	const auto boolean   = TypeBool(state);
+	const auto signature = state.builder.Type(spv::OpTypeFunction, TypeU64(state), TypeU64(state));
+	state.open_guest_function = state.builder.AllocateId();
+	const auto address        = state.builder.AllocateId();
+	state.builder.AddName(state.open_guest_function, "open_guest_page");
+	state.builder.AddFunction(spv::OpFunction, TypeU64(state), state.open_guest_function,
+	                          spv::FunctionControlMaskNone, signature);
+	state.builder.AddFunction(spv::OpFunctionParameter, TypeU64(state), address);
+	EmitLabel(state, state.builder.AllocateId());
+	const auto page = EmitGuestPage(state, address);
+	const auto device =
+	    EmitValueOrDefaultIfCondition(state, page.valid, TypeU64(state), ConstantU64(state, 0),
+	                                  [&]() { return GetBdaPointer(state, address); });
+	const auto backed = Binary(state, spv::OpINotEqual, boolean, device, ConstantU64(state, 0));
+	EmitIfCondition(state, backed, [&]() {
+		const auto pointer = AddressWriteElementPointer(state, page.word);
+		const auto bits    = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, type, bits, pointer);
+		const auto closed = [&](uint32_t value) {
+			return Binary(state, spv::OpIEqual, boolean, EmitPageBit(state, page, value),
+			              ConstantU32(state, 0));
+		};
+		EmitIfCondition(state, closed(bits), [&]() {
+			const auto mask =
+			    Binary(state, spv::OpShiftLeftLogical, type, ConstantU32(state, 1),
+			           Binary(state, spv::OpBitwiseAnd, type, page.index, ConstantU32(state, 31)));
+			const auto old = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAtomicOr, type, old, pointer,
+			                          ConstantU32(state, spv::ScopeDevice),
+			                          ConstantU32(state, spv::MemorySemanticsMaskNone), mask);
+			EmitIfCondition(state, closed(old), [&]() {
+				EmitListStore(state, address, ConstantU32(state, 0), ConstantU32(state, 0));
+			});
+		});
+	});
+	state.builder.AddFunction(spv::OpReturnValue, device);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
+uint32_t EmitAddressAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state     = ctx.state;
+	const auto operation = static_cast<IR::AtomicOp>(inst.Arg(3).Resolve().U32());
+	const bool wide      = inst.GetType() == IR::Type::U64;
+	const auto type      = wide ? TypeU64(state) : TypeU32(state);
+	const auto zero      = wide ? ConstantU64(state, 0) : ConstantU32(state, 0);
+	return EmitValueOrDefaultIfCondition(state, ctx.Arg(inst, 6), type, zero, [&]() {
+		const auto address = Binary(state, spv::OpBitwiseAnd, TypeU64(state),
+		                            GuestAddress(ctx, inst, ctx.Memory(inst)),
+		                            ConstantU64(state, ~uint64_t {wide ? 7u : 3u}));
+		const auto device  = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionCall, TypeU64(state), device,
+		                          state.open_guest_function, address);
+		const auto backed =
+		    Binary(state, spv::OpINotEqual, TypeBool(state), device, ConstantU64(state, 0));
+		return EmitValueOrDefaultIfCondition(state, backed, type, zero, [&]() {
+			const auto pointer =
+			    Unary(state, spv::OpConvertUToPtr,
+			          TypePointer(state, spv::StorageClassPhysicalStorageBuffer, type), device);
+			const auto value  = ctx.Arg(inst, 4);
+			const auto scope  = ConstantU32(state, spv::ScopeDevice);
+			const auto none   = ConstantU32(state, spv::MemorySemanticsMaskNone);
+			const auto native = [&] {
+				switch (operation) {
+					case IR::AtomicOp::Swap: return spv::OpAtomicExchange;
+					// FCMPSWAP compares bits, as BUFFER_ATOMIC_FCMPSWAP does.
+					case IR::AtomicOp::CmpSwap:
+					case IR::AtomicOp::FCmpSwap: return spv::OpAtomicCompareExchange;
+					case IR::AtomicOp::Add: return spv::OpAtomicIAdd;
+					case IR::AtomicOp::Sub: return spv::OpAtomicISub;
+					case IR::AtomicOp::SMin: return spv::OpAtomicSMin;
+					case IR::AtomicOp::UMin: return spv::OpAtomicUMin;
+					case IR::AtomicOp::SMax: return spv::OpAtomicSMax;
+					case IR::AtomicOp::UMax: return spv::OpAtomicUMax;
+					case IR::AtomicOp::And: return spv::OpAtomicAnd;
+					case IR::AtomicOp::Or: return spv::OpAtomicOr;
+					case IR::AtomicOp::Xor: return spv::OpAtomicXor;
+					default: return spv::OpNop;
+				}
+			}();
+			if (native == spv::OpNop) {
+				return AtomicUpdate(
+				    state, pointer, IR::ResourceKind::Global,
+				    [&](uint32_t old) {
+					    return EmitAtomicOpReplacement(state, operation, wide, false, old, value,
+					                                   value);
+				    },
+				    type);
+			}
+			const auto old = state.builder.AllocateId();
+			if (native == spv::OpAtomicCompareExchange) {
+				state.builder.AddFunction(native, type, old, pointer, scope, none, none, value,
+				                          ctx.Arg(inst, 5));
+			} else {
+				state.builder.AddFunction(native, type, old, pointer, scope, none, value);
+			}
+			EmitAtomicMemoryBarrier(state, IR::ResourceKind::Global);
+			return old;
+		});
+	});
+}
+
+uint32_t EmitBufferAtomicOp(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto& mem       = ctx.Memory(inst);
+	auto&       state     = ctx.state;
+	const auto  operation = static_cast<IR::AtomicOp>(inst.Arg(4).Resolve().U32());
+	const auto  value     = ctx.Arg(inst, 5);
+	if (inst.GetType() != IR::Type::U64) {
+		return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
+			return AtomicUpdate(state, pointer, mem.kind, [&](uint32_t old) {
+				return EmitAtomicOpReplacement(state, operation, false, false, old, value, value);
+			});
+		});
+	}
+	return EmitBufferAccess64(ctx, inst, mem, [&](uint32_t pointer) {
+		return AtomicUpdate(
+		    state, pointer, mem.kind,
+		    [&](uint32_t old) {
+			    return EmitAtomicOpReplacement(state, operation, true, false, old, value, value);
+		    },
+		    TypeU64(state));
+	});
+}
+
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
@@ -1464,25 +1803,12 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto& mem   = ctx.Memory(inst);
-	auto&       state = ctx.state;
-	return EmitValueOrDefaultIfCondition(
-	    state, ctx.Arg(inst, inst.NumArgs() - 1), TypeU64(state), ConstantU64(state, 0), [&]() {
-		    const auto resource =
-		        PrepareStorageBufferResourceAccess(state, mem, state.storage_buffers[3]);
-		    const auto byte_address = ByteAddress(ctx, inst, mem);
-		    const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte_address,
-		                              ConstantU32(state, 3u));
-		    return EmitValueOrDefaultIfCondition(
-		        state, EmitMemoryElementInBounds(state, resource, index), TypeU64(state),
-		        ConstantU64(state, 0), [&]() {
-			        const auto pointer = EmitStorageBufferElementPointer(
-			            state, resource, index, TypeStorageBufferElementPointer(state, 64));
-			        const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			        EmitAtomicMemoryBarrier(state, mem.kind);
-			        return old;
-		        });
-	    });
+	const auto& mem = ctx.Memory(inst);
+	return EmitBufferAccess64(ctx, inst, mem, [&](uint32_t pointer) {
+		const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+		EmitAtomicMemoryBarrier(ctx.state, mem.kind);
+		return old;
+	});
 }
 
 void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -1508,7 +1834,17 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.builder.AddFunction(
 		    spv::OpAccessChain, TypePointer(state, state.lds_storage_class, TypeU64(state)),
 		    pointer, state.lds_u64_variable, ConstantU32(state, 0), native_index);
-		const auto old = state.builder.AllocateId();
+        if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicOp64) {
+            const auto operation = static_cast<IR::AtomicOp>(inst.Arg(1).Resolve().U32());
+            return AtomicUpdate(
+                state, pointer, IR::ResourceKind::Lds,
+                [&](uint32_t value) {
+                    return EmitAtomicOpReplacement(state, operation, true, true, value,
+				                                        ctx.Arg(inst, 2), ctx.Arg(inst, 3));
+                },
+                TypeU64(state));
+        }
+        const auto old = state.builder.AllocateId();
 		const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
 		const auto acquire_release =
@@ -1732,8 +2068,12 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
+	const auto  address           = IR::AddressOpcodeInfoOf(op);
 	if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
+	else if (address.access == IR::AddressAccess::Write && mem.kind != IR::ResourceKind::Scratch)
+		StoreBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
+		         address.data_bits, ctx.Arg(inst, inst.NumArgs() - 2));
 	else if (buffer_components > 1u)
 		StoreBuffer(ctx, inst, buffer_components);
 	else if (shared_components > 1u)
@@ -1784,6 +2124,18 @@ uint32_t EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst)
 		                 return Binary(state, spv::OpBitwiseOr, TypeU32(state),
 		                               Binary(state, spv::OpBitwiseAnd, TypeU32(state), old, keep), value);
 	                 });
+}
+
+// old >= first ? old - first : old + second.
+uint32_t EmitSharedAtomicWrap32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto first = ctx.Arg(inst, 1);
+	return EmitAtomicUpdate(
+	    ctx, inst, ctx.Memory(inst), [first](EmitterState& state, uint32_t old, uint32_t second) {
+		    return Select(state, TypeU32(state),
+		                  Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), old, first),
+		                  Binary(state, spv::OpISub, TypeU32(state), old, first),
+		                  Binary(state, spv::OpIAdd, TypeU32(state), old, second));
+	    });
 }
 
 uint32_t EmitSwizzleU32(ValueEmitContext& ctx, const IR::Inst& inst) {

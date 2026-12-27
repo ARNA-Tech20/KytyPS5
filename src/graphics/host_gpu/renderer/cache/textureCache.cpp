@@ -975,8 +975,13 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
-		const auto copies = info.BufferCopies(linear.offset);
+		// ArnaSX: after a small write through a buffer only the rows it touched are read again.
+		const auto [stale_begin, stale_end] = image.StaleBytes();
+		const auto regions = stale_end != 0 ? info.RegionsOf(stale_begin, stale_end)
+		                                    : std::vector<ImageInfo::Region> {};
+		const auto linear  = m_tiler.Detile(source.Handle(), source_offset, info, regions);
+		const auto copies  = regions.empty() ? info.BufferCopies(linear.offset)
+		                                     : info.RegionCopies(linear.offset, regions);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		return;
@@ -2010,14 +2015,15 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 	std::vector<ImageId> written;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
 		const auto& data = image.info.data;
-		bool        take = data.address == address;
+		bool        take = write != BufferWrite::Pages && data.address == address;
 		if (!take && !image.depth_id && CanDownload(image)) {
 			// A binding that begins outside the image and is larger than it says nothing about
 			// this image: games bind whole pools for writing. An image the same draw or dispatch
 			// writes keeps those writes.
-			const bool likely = write == BufferWrite::Range ||
-			                    ((address > data.address || size <= data.size) &&
-			                     !image.binding.is_target && !image.binding.shader_write);
+			const bool likely =
+			    write == BufferWrite::Range ||
+			    ((write == BufferWrite::Pages || address > data.address || size <= data.size) &&
+			     !image.binding.is_target && !image.binding.shader_write);
 			take = likely && (!image.SafeToDownload() || HoldsOnlyCopy(image));
 			if (!likely) {
 				image.MarkMaybeOverwritten();
@@ -2039,8 +2045,17 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 		const auto& data  = image.info.data;
 		const bool  replaced =
 		    write == BufferWrite::Range && address <= data.address && data.End() <= address + size;
-		if (replaced || !HoldsOnlyCopy(image) || !PublishImage(image)) {
-			image.ClearGpuModified();
+		// Without this write the image and the buffer hold the same, so only its bytes are stale.
+		const bool same      = !image.IsGpuModified() && !image.IsMaybeOverwritten();
+		const bool published = !replaced && HoldsOnlyCopy(image) && PublishImage(image);
+		if (published) {
+			image.ClearBufferModified();
+		}
+		image.ClearGpuModified();
+		if ((published || same) && !image.IsCpuDirty()) {
+			image.MarkBufferModified(std::max(address, data.address) - data.address,
+			                         std::min(address + size, data.End()) - data.address);
+		} else {
 			image.MarkBufferModified();
 		}
 	}

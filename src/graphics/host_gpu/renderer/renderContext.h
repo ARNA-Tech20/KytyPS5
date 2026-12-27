@@ -62,6 +62,20 @@ public:
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+	// Calls func(begin, end) for the mapped parts of a range, without holding the lock.
+	template <typename Func>
+	void ForEachMapped(uint64_t vaddr, uint64_t size, Func&& func) const {
+		std::vector<std::pair<uint64_t, uint64_t>> parts;
+		{
+			std::shared_lock lock(m_mapped_ranges_mutex);
+			m_mapped_ranges.ForEachInRange(vaddr, size, [&parts](uint64_t begin, uint64_t end) {
+				parts.emplace_back(begin, end);
+			});
+		}
+		for (const auto& [begin, end]: parts) {
+			func(begin, end);
+		}
+	}
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();

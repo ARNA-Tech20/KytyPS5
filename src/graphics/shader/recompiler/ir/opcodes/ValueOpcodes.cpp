@@ -144,6 +144,8 @@ BufferAccess BufferAccessOf(ValueOpcode opcode) {
 		case ValueOpcode::BufferAtomicOr32:
 		case ValueOpcode::BufferAtomicOr64:
 		case ValueOpcode::BufferAtomicXor32:
+		case ValueOpcode::BufferAtomicOp32:
+		case ValueOpcode::BufferAtomicOp64:
 		case ValueOpcode::BufferAtomicFMin32:
 		case ValueOpcode::BufferAtomicFMax32: return BufferAccess::Atomic;
 		default: return BufferAccess::None;
@@ -162,6 +164,7 @@ uint32_t BufferComponentCount(ValueOpcode opcode) {
 		case ValueOpcode::BufferAtomicIAdd64:
 		case ValueOpcode::BufferAtomicUMin64:
 		case ValueOpcode::BufferAtomicAnd64:
+		case ValueOpcode::BufferAtomicOp64:
 		case ValueOpcode::BufferAtomicOr64:
 		case ValueOpcode::LoadBufferU32x2:
 		case ValueOpcode::StoreBufferU32x2: return 2u;
@@ -216,6 +219,8 @@ SharedAccess SharedAccessOf(ValueOpcode opcode) {
 		case ValueOpcode::SharedAtomicOr32:
 		case ValueOpcode::SharedAtomicOr64:
 		case ValueOpcode::SharedAtomicXor32:
+		case ValueOpcode::SharedAtomicWrap32:
+		case ValueOpcode::SharedAtomicOp64:
 		case ValueOpcode::SharedAtomicMaskedOr32: return SharedAccess::Atomic;
 		case ValueOpcode::DataAppend: return SharedAccess::Append;
 		case ValueOpcode::DataConsume: return SharedAccess::Consume;
@@ -225,6 +230,7 @@ SharedAccess SharedAccessOf(ValueOpcode opcode) {
 
 uint32_t SharedComponentCount(ValueOpcode opcode) {
 	switch (opcode) {
+		case ValueOpcode::SharedAtomicOp64:
 		case ValueOpcode::SharedAtomicISub64:
 		case ValueOpcode::SharedAtomicSMin64:
 		case ValueOpcode::SharedAtomicUMin64:
@@ -254,6 +260,8 @@ AddressOpcodeInfo AddressOpcodeInfoOf(ValueOpcode opcode) {
 		case ValueOpcode::StoreAddressU8: return {AddressAccess::Write, 8u};
 		case ValueOpcode::StoreAddressU16: return {AddressAccess::Write, 16u};
 		case ValueOpcode::StoreAddressU32: return {AddressAccess::Write, 32u};
+		case ValueOpcode::AddressAtomicU32: return {AddressAccess::Write, 32u};
+		case ValueOpcode::AddressAtomicU64: return {AddressAccess::Write, 64u};
 		default: return {};
 	}
 }

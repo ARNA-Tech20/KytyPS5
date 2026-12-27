@@ -302,6 +302,93 @@ uint64_t ImageInfo::LinearSize(uint32_t levels) const {
 	return size;
 }
 
+std::vector<ImageInfo::Region> ImageInfo::RegionsOf(uint64_t begin, uint64_t end) const {
+	const auto& block = tiling.block;
+	if (IsVolume() || IsDepth() || samples != 1 || begin >= end || end > data.size ||
+	    resources.layers == 0 || tiling.texel_height == 0 ||
+	    (IsTiled() ? block.block_depth != 1 || block.block_height == 0 || block.block_width == 0 ||
+	                     tiled_slice_stride == 0
+	               : GetColorTransform() != ColorTransform::None)) {
+		return {};
+	}
+	// Each layer holds all of its levels.
+	const auto stride = IsTiled() ? tiled_slice_stride : LinearLayout().slice_stride;
+	if (stride == 0) {
+		return {};
+	}
+	const auto          first_layer = std::min<uint64_t>(begin / stride, resources.layers - 1u);
+	const auto          last_layer = std::min<uint64_t>((end - 1u) / stride, resources.layers - 1u);
+	std::vector<Region> regions;
+	for (uint32_t level = 0; level < resources.levels; ++level) {
+		const auto& mip  = mip_layout[level];
+		const auto  rows = static_cast<uint32_t>(
+            (uint64_t {MipExtent(level).height} + tiling.texel_height - 1u) / tiling.texel_height);
+		Region region {level, static_cast<uint32_t>(first_layer),
+		               static_cast<uint32_t>(last_layer - first_layer + 1u), 0, rows};
+		if (first_layer == last_layer) {
+			const auto layer_begin = first_layer * stride + mip.offset;
+			const bool tail        = IsTiled() && level >= first_tail_level;
+			const auto layer_end =
+			    layer_begin + (tail ? uint64_t {block.block_size} : mip.size / resources.layers);
+			if (end <= layer_begin || begin >= layer_end) {
+				continue;
+			}
+			// The levels of a tail share blocks, the others have rows of blocks of their own.
+			if (!tail) {
+				const uint64_t row_height = IsTiled() ? block.block_height : 1u;
+				const uint64_t row_bytes  = IsTiled()
+				                                ? (uint64_t {mip.pitch} + block.block_width - 1u) /
+                                                     block.block_width * block.block_size
+				                                : uint64_t {mip.pitch} * block.bytes_per_element;
+				if (row_bytes == 0) {
+					return {};
+				}
+				const auto first = (std::max(begin, layer_begin) - layer_begin) / row_bytes;
+				const auto last  = (std::min(end, layer_end) - layer_begin - 1u) / row_bytes;
+				if (first * row_height >= rows) {
+					continue; // Padding below the last row.
+				}
+				region.first_row = static_cast<uint32_t>(first * row_height);
+				region.rows      = static_cast<uint32_t>(
+                    std::min<uint64_t>((last - first + 1u) * row_height, rows - region.first_row));
+			}
+		}
+		regions.push_back(region);
+	}
+	if (regions.size() > MaxRegions) {
+		regions.clear();
+	}
+	return regions;
+}
+
+std::vector<vk::BufferImageCopy> ImageInfo::RegionCopies(uint64_t                buffer_offset,
+                                                         std::span<const Region> regions) const {
+	const auto                       linear = LinearLayout();
+	std::vector<vk::BufferImageCopy> copies;
+	for (const auto& region: regions) {
+		const auto& mip       = linear.mips[region.level];
+		const auto  active    = MipExtent(region.level);
+		const auto  row_bytes = Multiply(mip.pitch, tiling.block.bytes_per_element);
+		const auto  stride    = linear.slice_stride != 0 ? linear.slice_stride : mip.size;
+		const auto  first     = region.first_row * tiling.texel_height;
+		for (uint32_t layer = 0; layer < region.layers; ++layer) {
+			vk::BufferImageCopy copy {};
+			copy.bufferOffset     = Add(Add(buffer_offset, mip.offset),
+			                            Add(Multiply(region.first_layer + layer, stride),
+			                                Multiply(region.first_row, row_bytes)));
+			copy.bufferRowLength  = mip.pitch * tiling.texel_width;
+			copy.imageSubresource = {DataAspect(pixel_format), region.level,
+			                         region.first_layer + layer, 1};
+			copy.imageOffset      = vk::Offset3D {0, static_cast<int32_t>(first), 0};
+			copy.imageExtent      = vk::Extent3D {
+                active.width, std::min(region.rows * tiling.texel_height, active.height - first),
+                1};
+			copies.push_back(copy);
+		}
+	}
+	return copies;
+}
+
 std::vector<vk::BufferImageCopy> ImageInfo::BufferCopies(uint64_t buffer_offset,
                                                          uint32_t levels) const {
 	levels = levels == 0 ? resources.levels : levels;

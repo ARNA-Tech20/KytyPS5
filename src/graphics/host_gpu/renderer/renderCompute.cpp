@@ -527,6 +527,7 @@ void RenderExecutor::EmitDispatchDirect(CommandBuffer& buffer, uint32_t thread_g
 		capture.EndOperation(std::move(line));
 	}
 	ResetBindings();
+	m_context.GetBufferCache().GetAddressWrites().End();
 }
 
 void RenderExecutor::EmitDispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
@@ -600,6 +601,7 @@ void RenderExecutor::EmitDispatchIndirect(CommandBuffer& buffer, uint64_t args_a
 		capture.EndOperation(std::move(line));
 	}
 	ResetBindings();
+	m_context.GetBufferCache().GetAddressWrites().End();
 }
 
 } // namespace Libs::Graphics

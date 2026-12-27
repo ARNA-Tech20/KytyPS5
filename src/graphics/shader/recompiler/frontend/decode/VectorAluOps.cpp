@@ -148,6 +148,9 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x40u, Opcode::V_FREXP_MANT_F32},
     {0x42u, Opcode::V_MOVRELD_B32},
     {0x43u, Opcode::V_MOVRELS_B32},
+    {0x44u, Opcode::V_MOVRELSD_B32},
+    {0x48u, Opcode::V_MOVRELSD_2_B32},
+    {0x68u, Opcode::V_SWAPREL_B32},
     {0x50u, Opcode::V_CVT_F16_U16},
     {0x51u, Opcode::V_CVT_F16_I16},
     {0x52u, Opcode::V_CVT_U16_F16},
@@ -347,6 +350,10 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x359u, Opcode::V_MED3_U16},
     {0x15du, Opcode::V_SAD_U32},
     {0x171u, Opcode::V_MSAD_U8},
+    {0x172u, Opcode::V_QSAD_PK_U16_U8},
+    {0x173u, Opcode::V_MQSAD_PK_U16_U8},
+    {0x174u, Opcode::V_TRIG_PREOP_F64},
+    {0x175u, Opcode::V_MQSAD_U32_U8},
     {0x15eu, Opcode::V_CVT_PK_U8_F32},
     {0x178u, Opcode::V_XOR3_B32},
     {0x12fu, Opcode::V_CVT_PKRTZ_F16_F32},
@@ -397,6 +404,7 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x378u, Opcode::V_PERMLANEX16_B32},
     {0x34bu, Opcode::V_FMA_F16},
     {0x342u, Opcode::V_INTERP_P1LL_F16},
+    {0x343u, Opcode::V_INTERP_P1LL_F16}, // v_interp_p1lv_f16, whose P2 does all the work too
     {0x35au, Opcode::V_INTERP_P2_F16},
     {0x36du, Opcode::V_ADD3_U32},
     {0x14fu, Opcode::V_ALIGNBYTE_B32},
@@ -581,6 +589,7 @@ bool IsFloat64ResultOpcode(Opcode opcode) {
 		case Opcode::V_MAX_F64:
 		case Opcode::V_FMA_F64:
 		case Opcode::V_LDEXP_F64:
+		case Opcode::V_TRIG_PREOP_F64:
 		case Opcode::V_DIV_FMAS_F64:
 		case Opcode::V_DIV_FIXUP_F64: return true;
 		default: return false;
@@ -795,6 +804,9 @@ const Vop1SdwaRule* FindVop1SdwaRule(Opcode opcode) {
 		case Opcode::V_READFIRSTLANE_B32:
 		case Opcode::V_MOVRELD_B32:
 		case Opcode::V_MOVRELS_B32:
+		case Opcode::V_MOVRELSD_B32:
+		case Opcode::V_MOVRELSD_2_B32:
+		case Opcode::V_SWAPREL_B32:
 		case Opcode::V_SWAP_B32: return nullptr;
 		default: break;
 	}
@@ -1322,6 +1334,7 @@ void DecodeVopcDpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_in
 
 uint32_t NativeVop3SourceCount(Opcode opcode) {
 	switch (opcode) {
+		case Opcode::V_TRIG_PREOP_F64:
 		case Opcode::V_LDEXP_F64:
 		case Opcode::V_CVT_PKNORM_I16_F16:
 		case Opcode::V_CVT_PKNORM_U16_F16:
@@ -1491,6 +1504,7 @@ bool SupportsNativeVop3SourceModifiers(Opcode opcode) {
 		case Opcode::V_MAC_LEGACY_F32:
 		case Opcode::V_MAD_LEGACY_F32:
 		case Opcode::V_MULLIT_F32:
+		case Opcode::V_TRIG_PREOP_F64:
 		case Opcode::V_LDEXP_F64:
 		case Opcode::V_DIV_FMAS_F32:
 		case Opcode::V_DIV_FMAS_F64:
@@ -1617,6 +1631,7 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool vopc16, bool permlane
 		case Opcode::V_MAD_U32_U16:
 		case Opcode::V_MAD_I32_I16:
 			return abs != 0u || (op_sel & ~0x3u) != 0u || omod != 0u || neg != 0u;
+		case Opcode::V_TRIG_PREOP_F64:
 		case Opcode::V_LDEXP_F64:
 		case Opcode::V_LDEXP_F32: return (abs & ~1u) != 0u || op_sel != 0u || (neg & ~1u) != 0u;
 		case Opcode::V_CVT_F32_UBYTE0:

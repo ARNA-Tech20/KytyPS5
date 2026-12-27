@@ -669,6 +669,8 @@ void EmitProgram(EmitterState& state) {
 		high.dispatcher_spills      = &dispatch.spills[1];
 	}
 	DefineGetBdaPointer(state);
+	DefineStoreGuestDword(state);
+	DefineOpenGuestPage(state);
 	DefineIndirectBufferLoads(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);

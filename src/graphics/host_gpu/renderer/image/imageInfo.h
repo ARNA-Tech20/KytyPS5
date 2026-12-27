@@ -120,6 +120,20 @@ struct ImageInfo {
 	[[nodiscard]] ImageLinearLayout                LinearLayout() const;
 	[[nodiscard]] uint64_t                         LinearSize(uint32_t levels = 0) const;
 	[[nodiscard]] vk::Extent3D                     MipExtent(uint32_t level) const;
+	// Layers of one level, or rows of elements in one of them.
+	struct Region {
+		uint32_t level;
+		uint32_t first_layer;
+		uint32_t layers;
+		uint32_t first_row;
+		uint32_t rows;
+	};
+	static constexpr size_t MaxRegions = 16;
+	// The parts of a color image that bytes of its guest memory belong to. Empty when they are too
+	// many or the layout does not keep rows together: then all of it.
+	[[nodiscard]] std::vector<Region> RegionsOf(uint64_t begin, uint64_t end) const;
+	[[nodiscard]] std::vector<vk::BufferImageCopy>
+	RegionCopies(uint64_t buffer_offset, std::span<const Region> regions) const;
 	[[nodiscard]] std::vector<vk::BufferImageCopy> BufferCopies(uint64_t buffer_offset = 0,
 	                                                            uint32_t levels        = 0) const;
 

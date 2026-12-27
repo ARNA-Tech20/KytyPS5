@@ -119,6 +119,9 @@ struct EmitterState {
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
+	uint32_t                                           address_writes_variable           = 0;
+	uint32_t                                           store_guest_function              = 0;
+	uint32_t                                           open_guest_function               = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
@@ -496,6 +499,8 @@ uint32_t EmitPrivateAtomic(EmitterState& state, spv::Op opcode, uint32_t pointer
 // The values INC and DEC atomics leave in memory: they wrap at `limit`.
 uint32_t AtomicIncrement(EmitterState& state, uint32_t old, uint32_t limit);
 uint32_t AtomicDecrement(EmitterState& state, uint32_t old, uint32_t limit);
+uint32_t EmitAtomicOpReplacement(EmitterState& state, IR::AtomicOp operation, bool wide,
+                                 bool shared, uint32_t old, uint32_t value, uint32_t second);
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
                                     bool max_value);
 
@@ -549,6 +554,8 @@ uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
 void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
+void     DefineStoreGuestDword(EmitterState& state);
+void     DefineOpenGuestPage(EmitterState& state);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);
@@ -642,11 +649,14 @@ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&
 	                                     std::forward<Fn>(fn));
 }
 
+// Replaces a value of `type`, U32 when it is zero, by desired(value) with a compare-exchange loop.
 template <typename Fn>
-uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind kind, Fn&& desired) {
+uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind kind, Fn&& desired,
+                      uint32_t type = 0) {
+	if (type == 0u) type = TypeU32(state);
 	if (IsPrivateLds(state, kind)) {
 		const auto old = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpLoad, TypeU32(state), old, pointer);
+		state.builder.AddFunction(spv::OpLoad, type, old, pointer);
 		state.builder.AddFunction(spv::OpStore, pointer, desired(old));
 		return old;
 	}
@@ -660,15 +670,13 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	const auto exchanged = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBranch, preheader);
 	EmitLabel(state, preheader);
-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
-	                          ConstantU32(state, scope),
+	state.builder.AddFunction(spv::OpAtomicLoad, type, initial, pointer, ConstantU32(state, scope),
 	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
 	state.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(state, header);
-	state.builder.AddFunction(spv::OpPhi, TypeU32(state), observed, initial, preheader, exchanged,
-	                          cont);
+	state.builder.AddFunction(spv::OpPhi, type, observed, initial, preheader, exchanged, cont);
 	const auto next = desired(observed);
-	state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), exchanged, pointer,
+	state.builder.AddFunction(spv::OpAtomicCompareExchange, type, exchanged, pointer,
 	                          ConstantU32(state, scope),
 	                          ConstantU32(state, spv::MemorySemanticsMaskNone),
 	                          ConstantU32(state, spv::MemorySemanticsMaskNone), next, observed);

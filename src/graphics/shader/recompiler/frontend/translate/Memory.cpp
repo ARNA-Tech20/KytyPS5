@@ -1,6 +1,7 @@
 #include "common/assert.h"
-#include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
+#include "graphics/shader/recompiler/frontend/decode/MemoryOps.h"
+#include "graphics/shader/recompiler/frontend/translate/Translator.h"
 
 #include <algorithm>
 #include <array>
@@ -90,11 +91,12 @@ IR::MemoryInfo MemoryInfoFromDecoded(const Decoder::Instruction& decoded) {
 	memory.idxen         = decoded.idxen;
 	memory.offen         = decoded.offen;
 	// Vector loads use GLC/DLC to bypass L0/GL1; atomics use GLC only to return data.
-	const bool buffer_atomic = decoded.opcode >= Decoder::Opcode::BUFFER_ATOMIC_SWAP &&
-	                           decoded.opcode <= Decoder::Opcode::BUFFER_ATOMIC_FMAX;
+	const bool atomic = (decoded.opcode >= Decoder::Opcode::BUFFER_ATOMIC_SWAP &&
+	                     decoded.opcode <= Decoder::Opcode::BUFFER_ATOMIC_FMAX) ||
+	                    Decoder::IsFlatAtomicOpcode(decoded.opcode);
 	memory.coherent = (memory.kind == ResourceKind::Buffer || memory.kind == ResourceKind::Flat ||
 	                   memory.kind == ResourceKind::Global) &&
-	                  !buffer_atomic && (decoded.glc || decoded.dlc);
+	                  !atomic && (decoded.glc || decoded.dlc);
 	memory.resource      = ResourceIndexFromOperand(decoded.src1);
 	memory.sampler       = ResourceIndexFromOperand(decoded.src2);
 	if (memory.kind == ResourceKind::ScalarBuffer) {
@@ -107,7 +109,9 @@ IR::MemoryInfo MemoryInfoFromDecoded(const Decoder::Instruction& decoded) {
 	if (decoded.opcode == Decoder::Opcode::DS_READ2_B64 ||
 	    decoded.opcode == Decoder::Opcode::DS_READ2ST64_B64 ||
 	    decoded.opcode == Decoder::Opcode::DS_WRITE2_B64 ||
-	    decoded.opcode == Decoder::Opcode::DS_WRITE2ST64_B64) {
+	    decoded.opcode == Decoder::Opcode::DS_WRITE2ST64_B64 ||
+	    decoded.opcode == Decoder::Opcode::DS_WRXCHG2_RTN_B64 ||
+	    decoded.opcode == Decoder::Opcode::DS_WRXCHG2ST64_RTN_B64) {
 		memory.data_dwords = 4u;
 	} else if (decoded.opcode == Decoder::Opcode::DS_READ2_B32 ||
 	           decoded.opcode == Decoder::Opcode::DS_READ2ST64_B32 ||
@@ -491,8 +495,22 @@ void Translator::BUFFER_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode
 	const auto data_src = MemorySourceAt(inst, 0);
 	const auto flags    = AddMemoryInfo(memory, inst.pc);
 	IR::Value  result;
-	if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32 ||
-	    opcode == IR::ValueOpcode::BufferAtomicCmpSwap64) {
+	if (opcode == IR::ValueOpcode::BufferAtomicOp32 ||
+	    opcode == IR::ValueOpcode::BufferAtomicOp64) {
+		using O                   = Decoder::Opcode;
+		const auto      operation = inst.opcode == O::BUFFER_ATOMIC_CSUB      ? IR::AtomicOp::CSub
+		                            : inst.opcode == O::BUFFER_ATOMIC_INC_X2  ? IR::AtomicOp::Inc
+		                            : inst.opcode == O::BUFFER_ATOMIC_DEC_X2  ? IR::AtomicOp::Dec
+		                            : inst.opcode == O::BUFFER_ATOMIC_FMIN_X2 ? IR::AtomicOp::FMin
+		                                                                      : IR::AtomicOp::FMax;
+		const IR::Value value =
+		    memory.data_dwords == 2u ? IR::Value(ReadU64(data_src)) : IR::Value(ReadU32(data_src));
+		result = ir.Emit(opcode,
+		                 {resource, address.index, address.offset, address.soffset,
+		                  IR::Value(static_cast<uint32_t>(operation)), value, ir.GetExec()},
+		                 flags);
+	} else if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32 ||
+	           opcode == IR::ValueOpcode::BufferAtomicCmpSwap64) {
 		const bool wide       = opcode == IR::ValueOpcode::BufferAtomicCmpSwap64;
 		const auto desired    = wide ? IR::Value(ReadU64(data_src)) : IR::Value(ReadU32(data_src));
 		const auto comparator = wide ? IR::Value(ReadU64(OffsetOperand(data_src, 2u)))
@@ -617,6 +635,94 @@ void Translator::FLAT_STORE(const Decoder::Instruction& inst) {
 		ir.Emit(opcode, {address.resource, address.low, address.high, value, ir.GetExec()},
 		        AddMemoryInfo(component, inst.pc));
 	}
+}
+
+void Translator::FLAT_ATOMIC(const Decoder::Instruction& inst) {
+	const auto swap        = static_cast<uint32_t>(Decoder::Opcode::FLAT_ATOMIC_SWAP);
+	const auto swap_x2     = static_cast<uint32_t>(Decoder::Opcode::FLAT_ATOMIC_SWAP_X2);
+	const auto opcode      = static_cast<uint32_t>(inst.opcode);
+	const bool wide        = opcode >= swap_x2;
+	const auto operation   = static_cast<IR::AtomicOp>(opcode - (wide ? swap_x2 : swap));
+	auto       memory      = MemoryInfoFromDecoded(inst);
+	memory.data_dwords     = 1u;
+	memory.data_bits       = wide ? 64u : 32u;
+	memory.component_count = 1u;
+	const auto address     = ReadAddressOperands(inst, 0);
+	const auto read        = [&](uint32_t offset) {
+        const auto operand = OffsetOperand(inst.src2, offset);
+        return wide ? IR::Value(ReadU64(operand)) : IR::Value(ReadU32(operand));
+	};
+	// DATA supplies the replacement, the registers after it the comparison.
+	const bool compares = operation == IR::AtomicOp::CmpSwap || operation == IR::AtomicOp::FCmpSwap;
+	const auto value    = read(0u);
+	const auto comparator = compares ? read(wide ? 2u : 1u) : value;
+	const auto result =
+	    ir.Emit(wide ? IR::ValueOpcode::AddressAtomicU64 : IR::ValueOpcode::AddressAtomicU32,
+	            {address.resource, address.low, address.high,
+	             IR::Value(static_cast<uint32_t>(operation)), value, comparator, ir.GetExec()},
+	            AddMemoryInfo(memory, inst.pc));
+	if (inst.glc) {
+		WriteOperand(inst.dst, result);
+	}
+}
+
+// A dword for each lane, behind each other at SADDR.
+void Translator::GLOBAL_ADDTID(const Decoder::Instruction& inst, bool store) {
+	auto memory            = MemoryInfoFromDecoded(inst);
+	memory.address_is_full = false;
+	const bool has_base    = inst.src1.kind != Decoder::OperandKind::Null;
+	const auto resource =
+	    GetAddressResource(ReadU32(inst.src1), has_base ? ReadU32(OffsetOperand(inst.src1, 1u))
+	                                                    : IR::U32(IR::Value(0u)));
+	const auto lane   = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto offset = ir.ShiftLeftLogical(lane, IR::U32(IR::Value(2u)));
+	const auto flags  = AddMemoryInfo(memory, inst.pc);
+	if (store) {
+		ir.Emit(IR::ValueOpcode::StoreAddressU32,
+		        {resource, offset, IR::Value(0u), ReadU32(inst.dst), ir.GetExec()}, flags);
+	} else {
+		WriteOperand(inst.dst, ir.Emit(IR::ValueOpcode::LoadAddressU32,
+		                               {resource, offset, IR::Value(0u), ir.GetExec()}, flags));
+	}
+}
+
+// The 64-bit operations SPIR-V has no atomic for.
+void Translator::DS_ATOMIC_OP64(const Decoder::Instruction& inst, IR::AtomicOp operation,
+                                bool returns_value) {
+	const auto memory  = MemoryInfoFromDecoded(inst);
+	const auto address = DsAddress(inst, ReadU32(inst.src0));
+	const auto value   = ReadU64(inst.src1);
+	const auto result  = ir.Emit(IR::ValueOpcode::SharedAtomicOp64,
+	                             {address, IR::Value(static_cast<uint32_t>(operation)), value,
+                                 inst.src_count == 3u ? ReadU64(inst.src2) : value, ir.GetExec()},
+	                             AddMemoryInfo(memory, inst.pc));
+	if (returns_value) {
+		WriteOperand(inst.dst, result);
+	}
+}
+
+// Two dwords, each replaced by the low 31 bits of its operand when the operand's top bit is set.
+void Translator::DS_CONDXCHG32(const Decoder::Instruction& inst) {
+	auto memory        = MemoryInfoFromDecoded(inst);
+	memory.data_dwords = memory.component_count = 1u;
+	const auto               address            = DsAddress(inst, ReadU32(inst.src0));
+	const auto               data               = ReadU32Pair(inst.src1);
+	std::array<IR::Value, 2> old;
+	for (uint32_t i = 0; i < 2u; i++) {
+		auto word = memory;
+		word.offset += i * 4u;
+		const auto set  = ir.INotEqual(ir.ShiftRightLogical(data[i], IR::U32(IR::Value(31u))),
+		                               IR::U32(IR::Value(0u)));
+		const auto zero = IR::U32(IR::Value(0u));
+		old[i] =
+		    ir.Emit(IR::ValueOpcode::SharedAtomicMaskedOr32,
+		            {address, ir.Select(set, IR::U32(IR::Value(0xffffffffu)), zero),
+		             ir.Select(set, ir.BitwiseAnd(data[i], IR::U32(IR::Value(0x7fffffffu))), zero),
+		             ir.GetExec()},
+		            AddMemoryInfo(word, inst.pc));
+	}
+	WriteOperand(inst.dst, old[0]);
+	WriteOperand(OffsetOperand(inst.dst, 1u), old[1]);
 }
 
 void Translator::IMAGE_GET_RESINFO(const Decoder::Instruction& inst) {
@@ -795,19 +901,25 @@ void Translator::DS_READ(const Decoder::Instruction& inst) {
 
 void Translator::DS_WRXCHG2(const Decoder::Instruction& inst) {
 	const auto memory  = MemoryInfoFromDecoded(inst);
+	const bool wide    = memory.data_dwords == 4u;
 	const auto address = DsAddress(inst, ReadU32(inst.src0));
 	auto       first   = memory;
-	first.data_dwords = first.component_count = 1u;
+	first.data_dwords = first.component_count = wide ? 2u : 1u;
 	auto second                               = first;
 	second.offset                             = memory.secondary_offset;
-	const auto data0 = ReadU32(inst.src1);
-	const auto data1 = ReadU32(inst.src2);
-	const auto old0  = ir.Emit(IR::ValueOpcode::SharedAtomicSwap32, {address, data0, ir.GetExec()},
-	                           AddMemoryInfo(first, inst.pc));
-	const auto old1  = ir.Emit(IR::ValueOpcode::SharedAtomicSwap32, {address, data1, ir.GetExec()},
-	                           AddMemoryInfo(second, inst.pc));
+	const auto read                           = [&](const Decoder::Operand& operand) {
+        return wide ? IR::Value(ReadU64(operand)) : IR::Value(ReadU32(operand));
+	};
+	const auto opcode =
+	    wide ? IR::ValueOpcode::SharedAtomicSwap64 : IR::ValueOpcode::SharedAtomicSwap32;
+	const auto data0 = read(inst.src1);
+	const auto data1 = read(inst.src2);
+	const auto old0 =
+	    ir.Emit(opcode, {address, data0, ir.GetExec()}, AddMemoryInfo(first, inst.pc));
+	const auto old1 =
+	    ir.Emit(opcode, {address, data1, ir.GetExec()}, AddMemoryInfo(second, inst.pc));
 	WriteOperand(inst.dst, old0);
-	WriteOperand(OffsetOperand(inst.dst, 1u), old1);
+	WriteOperand(OffsetOperand(inst.dst, wide ? 2u : 1u), old1);
 }
 
 void Translator::DS_READ2(const Decoder::Instruction& inst) {
@@ -1074,6 +1186,7 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		// Compares bits: only signed zeros and NaN differ from a floating-point comparison.
 		case Decoder::Opcode::BUFFER_ATOMIC_FCMPSWAP:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap32);
+		case Decoder::Opcode::BUFFER_ATOMIC_FCMPSWAP_X2:
 		case Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap64);
 		case Decoder::Opcode::BUFFER_ATOMIC_INC:
@@ -1120,6 +1233,13 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicFMin32);
 		case Decoder::Opcode::BUFFER_ATOMIC_FMAX:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicFMax32);
+		case Decoder::Opcode::BUFFER_ATOMIC_CSUB:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicOp32);
+		case Decoder::Opcode::BUFFER_ATOMIC_INC_X2:
+		case Decoder::Opcode::BUFFER_ATOMIC_DEC_X2:
+		case Decoder::Opcode::BUFFER_ATOMIC_FMIN_X2:
+		case Decoder::Opcode::BUFFER_ATOMIC_FMAX_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicOp64);
 		case Decoder::Opcode::BUFFER_ATOMIC_ADD_X2:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicIAdd64);
 
@@ -1180,7 +1300,32 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::DS_ADD_RTN_F32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicFAdd32, true);
 		case Decoder::Opcode::DS_WRXCHG2_RTN_B32:
-		case Decoder::Opcode::DS_WRXCHG2ST64_RTN_B32: return DS_WRXCHG2(inst);
+		case Decoder::Opcode::DS_WRXCHG2ST64_RTN_B32:
+		case Decoder::Opcode::DS_WRXCHG2_RTN_B64:
+		case Decoder::Opcode::DS_WRXCHG2ST64_RTN_B64: return DS_WRXCHG2(inst);
+		case Decoder::Opcode::DS_WRAP_RTN_B32:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicWrap32, true);
+		case Decoder::Opcode::DS_CMPST_F64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap64, false);
+		case Decoder::Opcode::DS_CMPST_RTN_F64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap64, true);
+		case Decoder::Opcode::DS_RSUB_U64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::RSub, false);
+		case Decoder::Opcode::DS_RSUB_RTN_U64:
+			return DS_ATOMIC_OP64(inst, IR::AtomicOp::RSub, true);
+		case Decoder::Opcode::DS_INC_U64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::Inc, false);
+		case Decoder::Opcode::DS_INC_RTN_U64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::Inc, true);
+		case Decoder::Opcode::DS_DEC_U64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::Dec, false);
+		case Decoder::Opcode::DS_DEC_RTN_U64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::Dec, true);
+		case Decoder::Opcode::DS_MIN_F64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::FMin, false);
+		case Decoder::Opcode::DS_MIN_RTN_F64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::FMin, true);
+		case Decoder::Opcode::DS_MAX_F64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::FMax, false);
+		case Decoder::Opcode::DS_MAX_RTN_F64: return DS_ATOMIC_OP64(inst, IR::AtomicOp::FMax, true);
+		case Decoder::Opcode::DS_MSKOR_B64:
+			return DS_ATOMIC_OP64(inst, IR::AtomicOp::MaskedOr, false);
+		case Decoder::Opcode::DS_MSKOR_RTN_B64:
+			return DS_ATOMIC_OP64(inst, IR::AtomicOp::MaskedOr, true);
+		case Decoder::Opcode::DS_CONDXCHG32_RTN_B64: return DS_CONDXCHG32(inst);
+		case Decoder::Opcode::DS_NOP: return;
 		case Decoder::Opcode::DS_ADD_U64:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd64, false);
 		case Decoder::Opcode::DS_ADD_RTN_U32:
@@ -1302,6 +1447,8 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::FLAT_STORE_DWORDX2:
 		case Decoder::Opcode::FLAT_STORE_DWORDX3:
 		case Decoder::Opcode::FLAT_STORE_DWORDX4: return FLAT_STORE(inst);
+		case Decoder::Opcode::GLOBAL_LOAD_DWORD_ADDTID: return GLOBAL_ADDTID(inst, false);
+		case Decoder::Opcode::GLOBAL_STORE_DWORD_ADDTID: return GLOBAL_ADDTID(inst, true);
 
 		case Decoder::Opcode::IMAGE_GET_RESINFO: return IMAGE_GET_RESINFO(inst);
 		case Decoder::Opcode::IMAGE_GET_LOD: return IMAGE_GET_LOD(inst);
@@ -1357,7 +1504,9 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::DS_WRITE_B64:
 		case Decoder::Opcode::DS_WRITE_B96:
 		case Decoder::Opcode::DS_WRITE_B128: return DS_WRITE(inst);
-		default: return FailMissingTranslation(inst);
+		default:
+			if (Decoder::IsFlatAtomicOpcode(inst.opcode)) return FLAT_ATOMIC(inst);
+			return FailMissingTranslation(inst);
 	}
 }
 

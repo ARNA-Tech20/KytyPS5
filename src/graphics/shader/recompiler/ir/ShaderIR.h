@@ -371,11 +371,12 @@ enum class DescriptorBindingKind : uint32_t {
 	FlattenedSrt,
 	ShaderData,
 	SharedMemory,
+	AddressWrites,
 	Count,
 };
 
 static_assert(static_cast<uint32_t>(DescriptorBindingKind::Samplers) == 51u);
-static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 58u);
+static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 59u);
 
 struct PushData {
 	static constexpr uint32_t DwordCount = 32;
@@ -558,6 +559,10 @@ struct ShaderInfo {
 	std::vector<SampledResourcePair> sampled_pairs;
 	std::vector<std::array<uint32_t, 2>> address_bases; // Flattened SRT slots of global bases.
 	std::vector<std::array<uint32_t, 2>> user_address_bases; // User data dwords of global bases.
+	// The bases of stores through addresses, out of the two lists above.
+	std::vector<std::array<uint32_t, 2>> store_bases;
+	std::vector<std::array<uint32_t, 2>> user_store_bases;
+	bool                                 unknown_store_base = false; // Some store has another base.
 	std::array<uint32_t, 2>          ray_query_tlas {}; // Flattened SRT slots of the TLAS header.
 	std::vector<StageInput>          inputs;
 	std::vector<StageOutput>         outputs;

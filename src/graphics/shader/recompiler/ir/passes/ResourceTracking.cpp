@@ -437,6 +437,9 @@ public:
 		m_info.sampled_pairs.clear();
 		m_info.address_bases.clear();
 		m_info.user_address_bases.clear();
+		m_info.store_bases.clear();
+		m_info.user_store_bases.clear();
+		m_info.unknown_store_base = false;
 		m_shader_writes = ClassifyWrites(program);
 	}
 
@@ -4509,6 +4512,9 @@ private:
 			if (memory.kind == ResourceKind::Flat && memory.address_is_full &&
 			    IsNoncanonicalFlatAddress(inst.Arg(2), active)) {
 				ValidateAddressHandle(inst.Arg(0), flags.pc);
+				if (op == ValueOpcode::AddressAtomicU32 || op == ValueOpcode::AddressAtomicU64) {
+					Fail(flags.pc, "FLAT atomics on LDS or scratch memory are not supported");
+				}
 				if (memory.data_bits != 32u || m_program.scratch_dwords == 0) {
 					Fail(flags.pc, "local FLAT access requires DWORD data and per-thread scratch storage");
 				}
@@ -4533,15 +4539,22 @@ private:
 			handle           = inst.Arg(0).Resolve().TryInstruction();
 			const auto* low  = AddressBaseRead(handle->Arg(0), active);
 			const auto* high = AddressBaseRead(handle->Arg(1), active);
-			if (low == nullptr || high == nullptr || low->GetOpcode() != high->GetOpcode()) return;
+			const bool  store = address_info.access == AddressAccess::Write;
+			if (low == nullptr || high == nullptr || low->GetOpcode() != high->GetOpcode()) {
+				m_info.unknown_store_base |= store;
+				return;
+			}
 			const bool user = low->GetOpcode() == ValueOpcode::GetUserData;
 			const auto slot = [&](const Inst* read) {
 				return user ? RegIndex(read->Arg(0).ScalarRegister()) - m_program.user_data_base
 				            : read->Arg(1).Resolve().U32();
 			};
 			const std::array base {slot(low), slot(high)};
-			auto&            bases = user ? m_info.user_address_bases : m_info.address_bases;
-			if (std::ranges::find(bases, base) == bases.end()) bases.push_back(base);
+			const auto       add = [&base](auto& bases) {
+                if (std::ranges::find(bases, base) == bases.end()) bases.push_back(base);
+			};
+			add(user ? m_info.user_address_bases : m_info.address_bases);
+			if (store) add(user ? m_info.user_store_bases : m_info.store_bases);
 			return;
 		}
 

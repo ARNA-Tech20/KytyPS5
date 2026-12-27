@@ -653,6 +653,12 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::BUFFER_ATOMIC_XOR_X2:
 		case Opcode::BUFFER_ATOMIC_FMIN:
 		case Opcode::BUFFER_ATOMIC_FMAX:
+		case Opcode::BUFFER_ATOMIC_CSUB:
+		case Opcode::BUFFER_ATOMIC_INC_X2:
+		case Opcode::BUFFER_ATOMIC_DEC_X2:
+		case Opcode::BUFFER_ATOMIC_FCMPSWAP_X2:
+		case Opcode::BUFFER_ATOMIC_FMIN_X2:
+		case Opcode::BUFFER_ATOMIC_FMAX_X2:
 		case Opcode::BUFFER_LOAD_SBYTE:
 		case Opcode::BUFFER_LOAD_SBYTE_D16:
 		case Opcode::BUFFER_LOAD_SBYTE_D16_HI:
@@ -679,6 +685,42 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::FLAT_STORE_DWORDX2:
 		case Opcode::FLAT_STORE_DWORDX3:
 		case Opcode::FLAT_STORE_DWORDX4:
+		case Opcode::GLOBAL_LOAD_DWORD_ADDTID:
+		case Opcode::GLOBAL_STORE_DWORD_ADDTID:
+		case Opcode::FLAT_ATOMIC_SWAP:
+		case Opcode::FLAT_ATOMIC_CMPSWAP:
+		case Opcode::FLAT_ATOMIC_ADD:
+		case Opcode::FLAT_ATOMIC_SUB:
+		case Opcode::FLAT_ATOMIC_CSUB:
+		case Opcode::FLAT_ATOMIC_SMIN:
+		case Opcode::FLAT_ATOMIC_UMIN:
+		case Opcode::FLAT_ATOMIC_SMAX:
+		case Opcode::FLAT_ATOMIC_UMAX:
+		case Opcode::FLAT_ATOMIC_AND:
+		case Opcode::FLAT_ATOMIC_OR:
+		case Opcode::FLAT_ATOMIC_XOR:
+		case Opcode::FLAT_ATOMIC_INC:
+		case Opcode::FLAT_ATOMIC_DEC:
+		case Opcode::FLAT_ATOMIC_FCMPSWAP:
+		case Opcode::FLAT_ATOMIC_FMIN:
+		case Opcode::FLAT_ATOMIC_FMAX:
+		case Opcode::FLAT_ATOMIC_SWAP_X2:
+		case Opcode::FLAT_ATOMIC_CMPSWAP_X2:
+		case Opcode::FLAT_ATOMIC_ADD_X2:
+		case Opcode::FLAT_ATOMIC_SUB_X2:
+		case Opcode::FLAT_ATOMIC_CSUB_X2:
+		case Opcode::FLAT_ATOMIC_SMIN_X2:
+		case Opcode::FLAT_ATOMIC_UMIN_X2:
+		case Opcode::FLAT_ATOMIC_SMAX_X2:
+		case Opcode::FLAT_ATOMIC_UMAX_X2:
+		case Opcode::FLAT_ATOMIC_AND_X2:
+		case Opcode::FLAT_ATOMIC_OR_X2:
+		case Opcode::FLAT_ATOMIC_XOR_X2:
+		case Opcode::FLAT_ATOMIC_INC_X2:
+		case Opcode::FLAT_ATOMIC_DEC_X2:
+		case Opcode::FLAT_ATOMIC_FCMPSWAP_X2:
+		case Opcode::FLAT_ATOMIC_FMIN_X2:
+		case Opcode::FLAT_ATOMIC_FMAX_X2:
 		case Opcode::DS_ADD_U32:
 		case Opcode::DS_ADD_U64:
 		case Opcode::DS_ADD_RTN_U32:
@@ -728,6 +770,25 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::DS_ADD_F32:
 		case Opcode::DS_ADD_RTN_F32:
 		case Opcode::DS_WRXCHG2ST64_RTN_B32:
+		case Opcode::DS_WRAP_RTN_B32:
+		case Opcode::DS_RSUB_U64:
+		case Opcode::DS_RSUB_RTN_U64:
+		case Opcode::DS_INC_U64:
+		case Opcode::DS_INC_RTN_U64:
+		case Opcode::DS_DEC_U64:
+		case Opcode::DS_DEC_RTN_U64:
+		case Opcode::DS_MSKOR_B64:
+		case Opcode::DS_MSKOR_RTN_B64:
+		case Opcode::DS_CMPST_F64:
+		case Opcode::DS_CMPST_RTN_F64:
+		case Opcode::DS_MIN_F64:
+		case Opcode::DS_MIN_RTN_F64:
+		case Opcode::DS_MAX_F64:
+		case Opcode::DS_MAX_RTN_F64:
+		case Opcode::DS_WRXCHG2_RTN_B64:
+		case Opcode::DS_WRXCHG2ST64_RTN_B64:
+		case Opcode::DS_CONDXCHG32_RTN_B64:
+		case Opcode::DS_NOP:
 		case Opcode::DS_AND_B32:
 		case Opcode::DS_AND_RTN_B32:
 		case Opcode::DS_OR_B32:

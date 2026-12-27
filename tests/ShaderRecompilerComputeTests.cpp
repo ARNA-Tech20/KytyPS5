@@ -99,6 +99,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -13544,8 +13545,8 @@ public:
     for (const u32 opcode : {2u, 3u, 4u, 5u})
       readers.emplace_back(opcode, make_reader(opcode, opcode < 4u));
     std::vector<std::vector<u32>> writers{make_writer(0x0a), make_writer(0x0b)};
-    // s_movrels_b32 is not implemented.
-    std::vector<u32> unsupported{EncodeSop1(0x2e, 20, 0)};
+    // s_rfe_b64 is not implemented.
+    std::vector<u32> unsupported{EncodeSop1(0x22, 20, 0)};
     AppendEnd(&unsupported);
     const auto map_code = [](const std::vector<u32> &code) {
       ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
@@ -13706,6 +13707,176 @@ public:
 
   // A GPU buffer write into an image's memory changes the texels it covers and no others, wherever
   // the write begins and whether memory or only the image holds the contents.
+  // FLAT and GLOBAL atomics: what each returns and leaves in memory, on pages no shader wrote to
+  // before, on pages opened for the shader, and with many threads on one counter.
+  template <typename Allocate>
+  void CheckAddressAtomics(const char *name, RenderContext &context, CommandProcessor &processor,
+                           Allocate &&allocate) {
+    auto &shaders = processor.GetShCtx();
+    auto &buffers = context.GetBufferCache();
+    std::list<std::vector<u32>> programs;
+    const auto map = [&](std::vector<u32> code) -> const std::vector<u32> & {
+      AppendEnd(&code);
+      const auto &kept = programs.emplace_back(std::move(code));
+      ShaderMapUserData(reinterpret_cast<uint64_t>(kept.data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(kept.size() * sizeof(u32))});
+      return kept;
+    };
+    const auto dispatch = [&](const std::vector<u32> &code, u32 threads, u32 groups) {
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                           .num_thread_x = threads,
+                           .num_thread_y = 1,
+                           .num_thread_z = 1,
+                           .wave_size = 64,
+                           .user_sgpr = 16,
+                           .tgid_x_en = true});
+      processor.DispatchDirect(groups, 1, 1, 0x41u);
+      context.GetCommandScheduler().Finish();
+    };
+    const auto set_address = [&](uint64_t address) {
+      shaders.SetCsUserSgpr(12, static_cast<u32>(address));
+      shaders.SetCsUserSgpr(13, static_cast<u32>(address >> 32u));
+    };
+    constexpr u32 glc = 1u << 16u;
+    enum Op : u32 { Swap, CmpSwap, Add, Sub, CSub, SMin, UMin, SMax, UMax, And, Or, Xor, Inc, Dec,
+                    FCmpSwap, FMin, FMax, Count };
+    constexpr uint64_t f = 0x3ff8000000000000u, g = 0xc002000000000000u, nan = 0x7ff8000000000001u;
+    struct Input { uint64_t old, data, compare; };
+    const std::array inputs{
+        Input{5, 3, 5},
+        Input{3, 5, 4},
+        Input{0, 7, 0},
+        Input{0xfffffffffffffff0u, 0x20, 1},
+        Input{0x8000000000000001u, 0x7ffffffffffffffeu, 0x8000000000000001u},
+        Input{0x00000001ffffffffu, 1, 0x00000001ffffffffu},
+        Input{f, g, f},
+        Input{g, f, 0},
+        Input{nan, f, nan},
+        Input{f, nan, 0},
+        Input{uint64_t{1} << 63u, 0, 0}};
+    const auto narrow = [](uint64_t value) -> uint64_t { // The same kind of value in 32 bits.
+      if (value == f) return 0x3fc00000u;
+      if (value == g) return 0xc0100000u;
+      if (value == nan) return 0x7fc00001u;
+      if (value == uint64_t{1} << 63u) return 0x80000000u;
+      return static_cast<u32>(value ^ (value >> 32u));
+    };
+    const auto apply = [](Op op, bool wide, uint64_t old, uint64_t data, uint64_t compare) {
+      const uint64_t mask = wide ? ~uint64_t{0} : 0xffffffffu;
+      const u32 unused = wide ? 0u : 32u;
+      const auto sign = [&](uint64_t v) { return static_cast<int64_t>(v << unused) >> unused; };
+      const auto real = [&](uint64_t v) {
+        return wide ? std::bit_cast<double>(v)
+                    : static_cast<double>(std::bit_cast<float>(static_cast<u32>(v)));
+      };
+      switch (op) {
+      case Swap: return data;
+      case CmpSwap:
+      case FCmpSwap: return old == compare ? data : old;
+      case Add: return (old + data) & mask;
+      case Sub: return (old - data) & mask;
+      case CSub: return old < data ? 0u : old - data;
+      case SMin: return sign(data) < sign(old) ? data : old;
+      case UMin: return std::min(data, old);
+      case SMax: return sign(data) > sign(old) ? data : old;
+      case UMax: return std::max(data, old);
+      case And: return old & data;
+      case Or: return old | data;
+      case Xor: return old ^ data;
+      case Inc: return old >= data ? 0u : old + 1u;
+      case Dec: return old == 0u || old > data ? data : old - 1u;
+      case FMin: return real(data) < real(old) ? data : old;
+      case FMax: return real(data) > real(old) ? data : old;
+      default: return uint64_t{0};
+      }
+    };
+    const uint64_t memory = allocate() + 0x100u;
+    const auto words = [](uint64_t address) { return reinterpret_cast<u32 *>(address); };
+    u32 cases = 0;
+    for (const bool global : {false, true}) {
+      for (const bool wide : {false, true}) {
+        for (u32 op = 0; op < Count; ++op) {
+          if (op == CSub && (wide || !global)) continue; // Only GLOBAL_ATOMIC_CSUB exists.
+          std::vector<u32> code;
+          for (u32 i = 0; i < 4; ++i) code.push_back(EncodeVop1(0x01, 1 + i, 8 + i));
+          if (global) {
+            AppendVMovU32(&code, 6, 0);
+          } else {
+            code.insert(code.end(), {EncodeVop1(0x01, 6, 12), EncodeVop1(0x01, 7, 13)});
+          }
+          // The result goes next to the operand.
+          const u32 seg = global ? 2u : 0u, saddr = global ? 12u : 0x7du;
+          const u32 opcode = (wide ? 0x50u : 0x30u) + op;
+          code.insert(code.end(), {EncodeFlat0(opcode, seg, 8) | glc, EncodeFlat1(8, saddr, 1, 6),
+                                   EncodeFlat0(wide ? 0x1d : 0x1c, seg, 24),
+                                   EncodeFlat1(0, saddr, 8, 6)});
+          const auto &program = map(std::move(code));
+          for (const auto &input : inputs) {
+            const auto value = [&](uint64_t v) { return wide ? v : narrow(v); };
+            const auto old = value(input.old), data = value(input.data),
+                       compare = value(input.compare);
+            const std::array<u32, 8> before{0x11111111u, 0x22222222u, static_cast<u32>(old),
+                                            wide ? static_cast<u32>(old >> 32u) : 0x33333333u,
+                                            0x44444444u, 0x55555555u, 0x66666666u, 0x77777777u};
+            std::ranges::copy(before, words(memory));
+            const u32 pairs = wide ? 2u : 1u;
+            for (u32 i = 0; i < pairs; ++i) {
+              shaders.SetCsUserSgpr(8 + i, static_cast<u32>(data >> (32u * i)));
+              shaders.SetCsUserSgpr(8 + pairs + i, static_cast<u32>(compare >> (32u * i)));
+            }
+            set_address(memory);
+            dispatch(program, 1, 1);
+            buffers.ReadMemory(memory, sizeof(before));
+            auto wanted = before;
+            const auto after = apply(static_cast<Op>(op), wide, old, data, compare);
+            for (u32 i = 0; i < pairs; ++i) {
+              wanted[2 + i] = static_cast<u32>(after >> (32u * i));
+              wanted[6 + i] = static_cast<u32>(old >> (32u * i));
+            }
+            std::array<u32, 8> found;
+            std::copy_n(words(memory), found.size(), found.begin());
+            Require(name, "atomic through an address", found == wanted,
+                    fmt::format("op {} {} {} bits, old {:#x} data {:#x} compare {:#x}: left {:08x}"
+                                " {:08x} returned {:08x} {:08x}, expected {:#x}", op,
+                                global ? "global" : "flat", wide ? 64 : 32, old, data, compare,
+                                found[2], found[3], found[6], found[7], after));
+            ++cases;
+          }
+        }
+      }
+    }
+    // Every thread takes a ticket and writes it into its own slot.
+    std::vector<u32> code{EncodeSop2(0x1e, 16, 16, InlineU32(6)), EncodeVop2(0x25, 0, 16, 0),
+                          EncodeVop2(0x1a, 2, InlineU32(2), 0), EncodeVop1(0x01, 6, 12),
+                          EncodeVop1(0x01, 7, 13)};
+    AppendVMovU32(&code, 1, 1);
+    code.insert(code.end(), {EncodeFlat0(0x32, 0, 0) | glc, EncodeFlat1(8, 0x7d, 1, 6),
+                             EncodeVop2(0x25, 6, Vgpr(2), 6), EncodeFlat0(0x1c, 0, 0x40),
+                             EncodeFlat1(0, 0x7d, 8, 6)});
+    const auto &tickets = map(std::move(code));
+    for (u32 round = 0; round < 3; ++round) {
+      const uint64_t counter = allocate();
+      for (u32 run = 0; run < 3; ++run) {
+        constexpr u32 threads = 256;
+        std::fill_n(words(counter), 16u + threads, 0xffffffffu);
+        words(counter)[0] = run * 1000u;
+        if (round == 1) buffers.ObtainBuffer(counter, 0x1000, false);
+        set_address(counter);
+        dispatch(tickets, 64, threads / 64u);
+        buffers.ReadMemory(counter, (16u + threads) * sizeof(u32));
+        std::vector<u32> found(words(counter) + 16, words(counter) + 16 + threads);
+        std::ranges::sort(found);
+        bool all = words(counter)[0] == run * 1000u + threads;
+        for (u32 i = 0; i < threads; ++i) all &= found[i] == run * 1000u + i;
+        Require(name, "tickets", all,
+                fmt::format("round {} run {}: counter {}, tickets {} to {}", round, run,
+                            words(counter)[0], found.front(), found.back()));
+      }
+    }
+    std::printf("[gpu]     AddressAtomics: %u cases\n", cases);
+  }
+
   void CheckBufferWritesUnderImages() {
     using F = Prospero::BufferFormat;
     using Tile = Prospero::TileMode;
@@ -13749,8 +13920,22 @@ public:
     load.insert(load.end(), {EncodeMubuf0(0x00, 0), EncodeMubuf1(2, 3, 20), 0xbf8c3f70u,
                              EncodeMimg0(0x08, 0x1), EncodeMimg1(2, 0, 0)});
     AppendEnd(&load);
+    // Stores through the address in s12 and s13, plus 4 bytes for every group and thread.
+    const auto make_flat = [&](u32 opcode, u32 value) {
+      std::vector<u32> code{EncodeSop2(0x1e, 16, 16, InlineU32(5)),
+                            EncodeVop2(0x1a, 2, InlineU32(2), 0), EncodeVop2(0x25, 2, 16, 2),
+                            EncodeVop1(0x01, 6, 12), EncodeVop1(0x01, 7, 13),
+                            EncodeVop2(0x25, 6, Vgpr(2), 6)};
+      AppendVMovLiteral(&code, 1, value);
+      code.insert(code.end(), {EncodeFlat0(opcode, 0, 0), EncodeFlat1(0, 0x7d, 1, 6)});
+      AppendEnd(&code);
+      return code;
+    };
+    const auto flat_byte = make_flat(0x18, 0x12345678u), flat_short = make_flat(0x1a, 0x12345678u),
+               flat_dword = make_flat(0x1c, written);
     for (const auto *code : std::initializer_list<const std::vector<u32> *>{
-             &copy, &fill, &store, &add, &fill_and_store, &load})
+             &copy, &fill, &store, &add, &fill_and_store, &load, &flat_byte, &flat_short,
+             &flat_dword})
       ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
                         {.type = Prospero::ShaderBinaryType::kCs,
                          .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
@@ -13836,6 +14021,69 @@ public:
                 fmt::format("written texel {:08x}, expected {:08x}; untouched texel {:08x}, "
                             "expected {:08x}", first, changed_value, second, other_value));
       };
+
+      // No descriptor names the memory: the first run finds the pages, the third trusts them.
+      const auto flat = [&](const std::vector<u32> &code, uint64_t address, u32 groups) {
+        shaders.SetCsUserSgpr(12, static_cast<u32>(address));
+        shaders.SetCsUserSgpr(13, static_cast<u32>(address >> 32u));
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 8,
+                             .num_thread_y = 1,
+                             .num_thread_z = 1,
+                             .wave_size = 64,
+                             .user_sgpr = 16,
+                             .tgid_x_en = true,
+                             .tgid_y_en = true});
+        processor.DispatchDirect(groups, 1, 1, 0x41u);
+      };
+      for (const auto tile : {Tile::kLinear, Tile::kStandard64KB}) {
+        for (const bool gpu : {false, true}) {
+          for (const u32 runs : {1u, 3u}) {
+            const auto before = gpu ? from_gpu : from_memory;
+            const auto image = allocate();
+            if (gpu) fill_image(image, tile);
+            expect("image before stores by address", image, tile, {0, 0, 0}, before, before);
+            for (u32 run = 0; run < runs; ++run) {
+              if (run == 2) fill_image(image, tile); // Settled, and the image is newer again.
+              flat(flat_dword, image, 1);
+            }
+            expect(fmt::format("stores by address, tile {}, GPU image {}, run {}",
+                               static_cast<u32>(tile), gpu, runs),
+                   image, tile, {0, 0, 0}, written, runs == 3 ? from_gpu : before);
+          }
+        }
+      }
+      // Bytes, halves and unaligned dwords, over a page boundary, on memory without a buffer.
+      for (const u32 bits : {8u, 16u, 32u}) {
+        for (const u32 misalign : {0u, 1u, 2u, 3u}) {
+          const auto memory = allocate() + 0x4000u - 16u + misalign;
+          std::array<uint8_t, 64> wanted;
+          for (u32 run = 0; run < 3; ++run) {
+            // The CPU changes the bytes around the stores in between.
+            const auto around = static_cast<uint8_t>(0xa0u + run);
+            std::memset(reinterpret_cast<void *>(memory - misalign), around, wanted.size());
+            wanted.fill(around);
+            const u32 value = bits == 32u ? written : 0x12345678u;
+            for (u32 thread = 0; thread < 8; ++thread)
+              std::memcpy(wanted.data() + misalign + thread * 4u, &value, bits / 8u);
+            flat(bits == 8u ? flat_byte : bits == 16u ? flat_short : flat_dword, memory, 1);
+            context.GetCommandScheduler().Finish();
+            buffers.ReadMemory(memory - misalign, wanted.size());
+            std::array<uint8_t, 64> found;
+            std::memcpy(found.data(), reinterpret_cast<const void *>(memory - misalign),
+                        found.size());
+            const auto wrong = std::ranges::mismatch(found, wanted).in1 - found.begin();
+            Require(name, "stores by address", found == wanted,
+                    fmt::format("{} bits, {} bytes off, run {}: byte {} is wrong", bits, misalign,
+                                run, wrong));
+          }
+        }
+      }
+      // An address no memory is mapped at.
+      flat(flat_dword, base + size + 0x10000000u, 1);
+      flat(flat_dword, 0x10u, 1);
+
+      CheckAddressAtomics(name, context, processor, allocate);
 
       enum class Write { Store, Add, Copy, Fill };
       const auto source = allocate();
@@ -24299,11 +24547,12 @@ public:
       }
       *linear = std::move(copied);
     };
-    const auto gpu_detile =
+    const auto detile_bytes =
         [&](const std::vector<uint8_t> &tiled, std::vector<uint8_t> *linear,
             uint64_t tiled_capacity, uint64_t linear_capacity,
-            const ImageInfo &info, TileManager *manager = nullptr,
-            uint64_t source_offset = 0) {
+            const ImageInfo &info, TileManager *manager,
+            uint64_t source_offset,
+            std::span<const ImageInfo::Region> regions = {}) {
           const uint64_t padded_tiled = align_dword(tiled_capacity);
           const uint64_t padded_linear = align_dword(linear_capacity);
           std::vector<uint8_t> source(source_offset + padded_tiled, 0x7b);
@@ -24323,7 +24572,8 @@ public:
             scheduler.Current().Handle().fillBuffer(
                 scratch.buffer, scratch.offset, scratch.size, 0xa5a5a5a5u);
           }
-          const auto result = tiler.Detile(input.buffer, source_offset, info);
+          const auto result =
+              tiler.Detile(input.buffer, source_offset, info, regions);
           Require(name, "detile capacity", result.size <= padded_linear,
                   "canonical transfer size exceeded the fixture output");
           const vk::BufferCopy copy{result.offset, 0, align_dword(result.size)};
@@ -24334,11 +24584,78 @@ public:
                        vk::AccessFlagBits::eTransferWrite);
           scheduler.Finish();
           *linear = read_bytes(output, linear_capacity);
-          if (info.IsTiled()) {
+          if (info.IsTiled() && regions.empty()) {
             keep_copied_bytes(linear, info);
           }
           DestroyBuffer(&output);
           DestroyBuffer(&input);
+        };
+    // ArnaSX: after a change of a few bytes, the regions they belong to must turn the old linear
+    // image into the new one.
+    uint32_t region_checks = 0;
+    std::mt19937_64 region_random(27);
+    const auto check_regions =
+        [&](const std::vector<uint8_t> &tiled, const std::vector<uint8_t> &before,
+            uint64_t tiled_capacity, uint64_t linear_capacity,
+            const ImageInfo &info, TileManager *manager, uint64_t source_offset) {
+          const auto end = std::min<uint64_t>(info.data.size, tiled.size());
+          for (uint32_t round = 0; round < 3 && end >= 4; round++) {
+            const uint64_t limits[]{4, 4096, end};
+            const uint64_t size = std::min<uint64_t>(
+                4 * (1 + region_random() % std::max<uint64_t>(limits[round] / 4, 1)), end);
+            const uint64_t begin = region_random() % (end - size + 1) & ~3ull;
+            const auto regions = info.RegionsOf(begin, begin + size);
+            if (regions.empty()) {
+              continue;
+            }
+            auto changed = tiled;
+            for (uint64_t i = begin; i < begin + size; i++) {
+              changed[i] ^= static_cast<uint8_t>(1u + region_random() % 255u);
+            }
+            std::vector<uint8_t> after, partial, updated = before;
+            detile_bytes(changed, &after, tiled_capacity, linear_capacity, info,
+                         manager, source_offset);
+            detile_bytes(changed, &partial, tiled_capacity, linear_capacity, info,
+                         manager, source_offset, regions);
+            const auto &tiling = info.tiling;
+            const uint64_t bpe = tiling.block.bytes_per_element;
+            for (const auto &copy : info.RegionCopies(0, regions)) {
+              const uint64_t rows = (copy.imageExtent.height + tiling.texel_height - 1u) /
+                                    tiling.texel_height;
+              const uint64_t bytes = (copy.imageExtent.width + tiling.texel_width - 1u) /
+                                     tiling.texel_width * bpe;
+              for (uint64_t row = 0; row < rows; row++) {
+                const auto offset =
+                    copy.bufferOffset +
+                    row * (copy.bufferRowLength / tiling.texel_width * bpe);
+                Require(name, "region bytes", offset + bytes <= partial.size(),
+                        "a region lies outside the detiled output");
+                std::copy_n(partial.begin() + offset, bytes, updated.begin() + offset);
+              }
+            }
+            const auto differs =
+                std::mismatch(updated.begin(), updated.end(), after.begin()).first -
+                updated.begin();
+            Require(name, "regions of a change", updated == after,
+                    fmt::format("bytes 0x{:x}+0x{:x} of {}, tile mode {}, {}x{}, {} levels, {} "
+                                "layers: wrong at 0x{:x} of the linear image",
+                                begin, size, info.data.size, static_cast<u32>(info.tile_mode),
+                                info.extent.width, info.extent.height, info.resources.levels,
+                                info.resources.layers, differs));
+            region_checks++;
+          }
+        };
+    const auto gpu_detile =
+        [&](const std::vector<uint8_t> &tiled, std::vector<uint8_t> *linear,
+            uint64_t tiled_capacity, uint64_t linear_capacity,
+            const ImageInfo &info, TileManager *manager = nullptr,
+            uint64_t source_offset = 0) {
+          detile_bytes(tiled, linear, tiled_capacity, linear_capacity, info,
+                       manager, source_offset);
+          if (info.IsTiled()) {
+            check_regions(tiled, *linear, tiled_capacity, linear_capacity, info,
+                          manager, source_offset);
+          }
         };
     const auto gpu_tile = [&](const std::vector<uint8_t> &linear,
                               std::vector<uint8_t> *tiled,
@@ -25481,8 +25798,10 @@ public:
             "native upload/download did not preserve padded 3D mip rows");
     DestroyBuffer(&volume_download);
     DestroyBuffer(&volume_upload);
-    std::printf("[gpu]     %-32s ok (%u cases, %u format/mode pairs)\n", name,
-                case_index, format_cases);
+    Require(name, "region coverage", region_checks > 100,
+            fmt::format("only {} partial updates were compared", region_checks));
+    std::printf("[gpu]     %-32s ok (%u cases, %u format/mode pairs, %u partial updates)\n", name,
+                case_index, format_cases, region_checks);
   }
 
 #include "PssrGpuTests.inc"
@@ -30952,12 +31271,14 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
 
   std::vector<u32> code;
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 7);
+  AppendVMovU32(&code, 5, 8);
+  AppendBufferLoadDword(&code, 12, 5); // Constant operands would fold the minimum away.
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
   AppendStoreVgpr(&code, 10, 0);
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 64);
+  AppendVMovU32(&code, 5, 12);
+  AppendBufferLoadDword(&code, 12, 5);
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
   AppendStoreVgpr(&code, 10, 1);
@@ -30966,8 +31287,9 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
   TestCase test;
   test.name = "Vop2SdwaMinU32PreservesWordDestination";
   test.code = code;
-  test.expected = {0xa1b20007u, 0xa1b2001fu};
-  test.opcodes = {O::V_MOV_B32, O::V_MIN_U32, O::BUFFER_STORE_DWORD,
+  test.initial = {0u, 0u, 7u, 64u};
+  test.expected = {0xa1b20007u, 0xa1b2001fu, 7u, 64u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_MIN_U32, O::BUFFER_STORE_DWORD,
                   O::S_ENDPGM};
   test.required_spirv = {" UMin ", "OpSelect"};
   return test;
@@ -31562,7 +31884,7 @@ TestCase VectorAddcWritesPerLaneCarryOut() {
                   O::S_ENDPGM};
   test.decoded_counts = {
       {"V_ADDC_U32 v2, vcc_lo, 0, v26.sdwa(sel=4,sext=1), vcc_lo", 1}};
-  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 3}};
+  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 2}};
   test.required_spirv = {"OpBitFieldSExtract"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
@@ -55612,10 +55934,8 @@ void CheckShaderRecompilerFatalContracts() {
         ShaderRecompiler::IR::DescriptorBindingKind::Count);
   });
 
-  ExpectFatal("WritableFlatStoreRejection", [] {
-    const auto test = FlatStoreVariants();
-    (void)CompileCase(test);
-  });
+  // ArnaSX: CheckBufferWritesUnderImages runs stores by address with the caches they depend on.
+  (void)CompileCase(FlatStoreVariants());
 
   ExpectFatal("GdsOrB64Rejection", [] {
     TestCase test;
@@ -56586,6 +56906,111 @@ void CheckPm4Predication(RenderContext &renderer) {
                 execution.MadeProgress() && predicated == 11 && unconditional == 22 &&
                 !processor.ShouldSkipPredicatedPackets(),
             "ready query did not reevaluate and execute the suspended packet's suffix");
+  }
+  processor.BufferWait();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
+// ArnaSX: a command or register this build does not support is left out; what follows it runs.
+void CheckPm4UnsupportedCommands(RenderContext &renderer) {
+  constexpr const char *name = "Pm4UnsupportedCommands";
+  CommandProcessor processor(renderer, 0);
+  processor.BufferInit();
+  alignas(8) uint32_t marker = 0;
+  uint32_t expected = 0;
+  std::vector<uint32_t> commands;
+  const auto packet = [&](uint32_t opcode, std::vector<uint32_t> body, uint32_t r = 0) {
+    commands.push_back(KYTY_PM4(static_cast<uint32_t>(body.size()) + 1u, opcode, r));
+    commands.insert(commands.end(), body.begin(), body.end());
+  };
+  const auto low = [](const void *p) { return static_cast<uint32_t>(reinterpret_cast<uint64_t>(p)); };
+  const auto high = [](const void *p) { return static_cast<uint32_t>(reinterpret_cast<uint64_t>(p) >> 32u); };
+  const auto run = [&](const std::string &stage) {
+    packet(Pm4::IT_WRITE_DATA, {5u << 8u, low(&marker), high(&marker), ++expected});
+    Pm4Execution execution;
+    const auto result = processor.Process(execution, commands);
+    commands.clear();
+    Require(name, stage.c_str(), result == Pm4ProcessResult::Complete && marker == expected,
+            "the command after the unsupported one did not run");
+  };
+  for (const uint32_t opcode : {0x1du, 0x21u, 0x51u, 0x5fu, 0x99u, 0xfeu, 0x8du}) {
+    packet(opcode, {1, 2, 3});
+    run(fmt::format("opcode 0x{:02x}", opcode));
+  }
+  for (const uint32_t opcode : {Pm4::IT_CONTEXT_CONTROL, Pm4::IT_SURFACE_SYNC,
+                                Pm4::IT_SET_CONFIG_REG, Pm4::IT_SET_QUEUE_REG}) {
+    packet(opcode, {1, 2, 3});
+    run(fmt::format("ignored opcode 0x{:02x}", opcode));
+  }
+  // Known commands in a form this build does not know.
+  packet(Pm4::IT_DRAW_INDEX_AUTO, {3, 0x40});
+  run("draw initiator");
+  packet(Pm4::IT_INDEX_BASE, {1, 2, 3, 4});
+  run("length of a known command");
+  packet(Pm4::IT_COPY_DATA, {8u | (5u << 8u), 0, 0, 0, 0});
+  run("copy source");
+  packet(Pm4::IT_WAIT_REG_MEM, {3, 0x100, 0, 1, 1, 10});
+  run("wait for a register");
+  packet(Pm4::IT_INDIRECT_BUFFER, {0, 0, 16});
+  run("null command buffer");
+  packet(Pm4::IT_NOP, {1, 2, 3}, 0x3fu);
+  run("custom code");
+  packet(Pm4::IT_ATOMIC_MEM, {3, low(&marker), high(&marker), 9, 0, 0, 0, 10});
+  run("memory atomic operation");
+
+  // An unknown register beside known ones.
+  packet(Pm4::IT_SET_CONTEXT_REG, {Pm4::DB_STENCIL_INFO, 0x00100801u});
+  packet(Pm4::IT_SET_CONTEXT_REG, {0x3f0u, 1, 2});
+  run("context register");
+  Require(name, "known context register",
+          processor.GetCtx().GetDepthRenderTarget().stencil_info.format ==
+              Prospero::StencilFormat::k8UInt,
+          "a register before the unknown one was lost");
+  std::array<uint32_t, 6> indirect{0x3f0u, 5, Pm4::DB_STENCIL_INFO, 0, 0x3f1u, 6};
+  packet(Pm4::IT_SET_CONTEXT_REG_INDIRECT, {low(indirect.data()), high(indirect.data()), 0, 3});
+  run("indirect context register");
+  Require(name, "known indirect context register",
+          processor.GetCtx().GetDepthRenderTarget().stencil_info.format !=
+              Prospero::StencilFormat::k8UInt,
+          "a register after the unknown one was lost");
+
+  struct Atomic {
+    uint32_t op;
+    uint64_t data, compare, before, after;
+  };
+  constexpr Atomic atomics[]{
+      {0x07, 9, 0, 5, 9}, {0x08, 9, 5, 5, 9}, {0x08, 9, 4, 5, 5}, {0x0f, 0xffffffff, 0, 5, 4},
+      {0x10, 6, 0, 5, 0xffffffff}, {0x11, 0xffffffff, 0, 5, 0xffffffff},
+      {0x12, 0xffffffff, 0, 5, 5}, {0x13, 0xffffffff, 0, 5, 5},
+      {0x14, 0xffffffff, 0, 5, 0xffffffff}, {0x15, 6, 0, 5, 4}, {0x16, 6, 0, 5, 7},
+      {0x17, 6, 0, 5, 3}, {0x18, 5, 0, 5, 0}, {0x18, 6, 0, 5, 6}, {0x19, 9, 0, 0, 9},
+      {0x19, 9, 0, 5, 4}, {0x19, 3, 0, 5, 3}, {0x4f, 3, 0, 5, 8},
+      {0x2f, 0xffffffffffffffff, 0, 0x100000000, 0xffffffff},
+      {0x31, 0xffffffffffffffff, 0, 5, 0xffffffffffffffff},
+      {0x68, 0x700000001, 0x500000002, 0x500000002, 0x700000001}};
+  for (const auto &test : atomics) {
+    alignas(8) uint64_t value[2]{test.before, 0x77};
+    packet(Pm4::IT_ATOMIC_MEM,
+           {test.op, low(value), high(value), static_cast<uint32_t>(test.data),
+            static_cast<uint32_t>(test.data >> 32u), static_cast<uint32_t>(test.compare),
+            static_cast<uint32_t>(test.compare >> 32u), 10});
+    run(fmt::format("atomic 0x{:02x}", test.op));
+    Require(name, "atomic result", value[0] == test.after && value[1] == 0x77,
+            fmt::format("operation 0x{:02x}: 0x{:x}, expected 0x{:x}", test.op, value[0], test.after));
+  }
+  {
+    // A compare and swap in the loop mode waits until it can swap.
+    alignas(8) uint32_t value = 1;
+    packet(Pm4::IT_ATOMIC_MEM, {0x08u | (1u << 8u), low(&value), high(&value), 7, 0, 0, 0, 10});
+    Pm4Execution execution;
+    Require(name, "atomic loop waits",
+            processor.Process(execution, commands) == Pm4ProcessResult::Blocked && value == 1,
+            "a failed compare and swap did not hold the queue");
+    value = 0;
+    Require(name, "atomic loop resumes",
+            processor.Process(execution, commands) == Pm4ProcessResult::Complete && value == 7,
+            "the compare and swap was not tried again");
+    commands.clear();
   }
   processor.BufferWait();
   std::printf("[host]    %-32s ok\n", name);
@@ -60560,6 +60985,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--packed-image-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ImageAtomicWrapSubAndFloatCompare());
+    CheckPm4UnsupportedCommands(vulkan.RuntimeRenderer());
+    if (std::getenv("KT_TILER")) { vulkan.CheckGpuTilerCpuParity(); return 0; }
     vulkan.CheckPackedImagesAndSkippedShaders();
     vulkan.CheckBufferWritesUnderImages();
     vulkan.CheckFrameCapture();
@@ -60725,6 +61152,7 @@ int main(int argc, char **argv) {
   CheckPm4SyntheticOcclusionCounterDump(vulkan.RuntimeRenderer());
   CheckPm4Predication(vulkan.RuntimeRenderer());
   CheckPm4StencilInfoValueLane(vulkan.RuntimeRenderer());
+  CheckPm4UnsupportedCommands(vulkan.RuntimeRenderer());
   CheckPm4NativeTargetGeometryRegisters(vulkan.RuntimeRenderer());
   CheckPm4IndirectShaderRegisters(vulkan.RuntimeRenderer());
   CheckPm4IndirectUconfigRegisters(vulkan.RuntimeRenderer());

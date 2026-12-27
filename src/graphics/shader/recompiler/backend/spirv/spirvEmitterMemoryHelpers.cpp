@@ -788,6 +788,94 @@ uint32_t EmitDsFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_
 	                          EmitOrU32(state, old, ConstantU32(state, 0x00400000u)), result);
 }
 
+namespace {
+
+// The bits an F64 minimum or maximum leaves in memory, by the rules of its 32-bit counterparts.
+uint32_t EmitFloatAtomicReplacement64(EmitterState& state, uint32_t old, uint32_t source,
+                                      bool max_value, bool shared) {
+	const auto type    = TypeU64(state);
+	const auto boolean = TypeBool(state);
+	const auto op      = [&](spv::Op opcode, uint32_t result, uint32_t left, uint64_t right) {
+        return Binary(state, opcode, result, left, ConstantU64(state, right));
+	};
+	struct Class {
+		uint32_t nan;
+		uint32_t signaling;
+		uint32_t zero;
+		uint32_t key;
+	};
+	const auto classify = [&](uint32_t bits) -> Class {
+		const auto magnitude = op(spv::OpBitwiseAnd, type, bits, 0x7fffffffffffffffull);
+		const auto nan       = op(spv::OpUGreaterThan, boolean, magnitude, 0x7ff0000000000000ull);
+		const auto loud      = op(spv::OpIEqual, boolean,
+		                          op(spv::OpBitwiseAnd, type, bits, 0x0008000000000000ull), 0u);
+		const auto negative  = op(spv::OpINotEqual, boolean,
+		                          op(spv::OpBitwiseAnd, type, bits, 0x8000000000000000ull), 0u);
+		return {nan, Binary(state, spv::OpLogicalAnd, boolean, nan, loud),
+		        op(spv::OpIEqual, boolean, magnitude, 0u),
+		        Select(state, type, negative, Unary(state, spv::OpNot, type, bits),
+		               op(spv::OpBitwiseXor, type, bits, 0x8000000000000000ull))};
+	};
+	const auto lhs = classify(old);
+	const auto rhs = classify(source);
+	if (!shared) {
+		const auto unordered =
+		    Binary(state, spv::OpLogicalOr, boolean,
+		           Binary(state, spv::OpLogicalOr, boolean, lhs.nan, rhs.nan),
+		           Binary(state, spv::OpLogicalAnd, boolean, lhs.zero, rhs.zero));
+		const auto better = Binary(state, max_value ? spv::OpUGreaterThan : spv::OpULessThan,
+		                           boolean, rhs.key, lhs.key);
+		return Select(state, type, unordered, old, Select(state, type, better, source, old));
+	}
+	const auto better = Binary(state, max_value ? spv::OpUGreaterThan : spv::OpULessThanEqual,
+	                           boolean, rhs.key, lhs.key);
+	auto       result = Select(state, type, better, source, old);
+	result            = Select(state, type, lhs.nan, source, result);
+	result            = Select(state, type, rhs.nan, old, result);
+	result            = Select(state, type, rhs.signaling,
+	                           op(spv::OpBitwiseOr, type, source, 0x0008000000000000ull), result);
+	return Select(state, type, lhs.signaling,
+	              op(spv::OpBitwiseOr, type, old, 0x0008000000000000ull), result);
+}
+
+} // namespace
+
+uint32_t EmitAtomicOpReplacement(EmitterState& state, IR::AtomicOp operation, bool wide,
+                                 bool shared, uint32_t old, uint32_t value, uint32_t second) {
+	const auto type     = wide ? TypeU64(state) : TypeU32(state);
+	const auto boolean  = TypeBool(state);
+	const auto constant = [&](uint32_t bits) {
+		return wide ? ConstantU64(state, bits) : ConstantU32(state, bits);
+	};
+	const auto above = [&] { return Binary(state, spv::OpUGreaterThan, boolean, old, value); };
+	switch (operation) {
+		case IR::AtomicOp::CSub:
+			return Select(state, type, above(), Binary(state, spv::OpISub, type, old, value),
+			              constant(0));
+		case IR::AtomicOp::Inc:
+			return Select(state, type, Binary(state, spv::OpUGreaterThanEqual, boolean, old, value),
+			              constant(0), Binary(state, spv::OpIAdd, type, old, constant(1)));
+		case IR::AtomicOp::Dec:
+			return Select(state, type,
+			              Binary(state, spv::OpLogicalOr, boolean,
+			                     Binary(state, spv::OpIEqual, boolean, old, constant(0)), above()),
+			              value, Binary(state, spv::OpISub, type, old, constant(1)));
+		case IR::AtomicOp::FMin:
+		case IR::AtomicOp::FMax: {
+			const bool max_value = operation == IR::AtomicOp::FMax;
+			return wide ? EmitFloatAtomicReplacement64(state, old, value, max_value, shared)
+			            : EmitFloatAtomicReplacement(state, old, value, max_value);
+		}
+		case IR::AtomicOp::RSub: return Binary(state, spv::OpISub, type, value, old);
+		case IR::AtomicOp::MaskedOr:
+			return Binary(
+			    state, spv::OpBitwiseOr, type,
+			    Binary(state, spv::OpBitwiseAnd, type, old, Unary(state, spv::OpNot, type, value)),
+			    second);
+		default: EXIT("atomic operation %u has no replacement\n", static_cast<uint32_t>(operation));
+	}
+}
+
 uint32_t EmitDsSwizzleTargetLane(EmitterState& state, uint32_t subid, uint32_t control) {
 	if ((control & 0xc000u) == 0xc000u) {
 		const uint32_t mask         = control & 0x1fu;

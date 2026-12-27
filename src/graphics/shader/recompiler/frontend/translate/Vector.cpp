@@ -18,6 +18,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_MOV_B32: MOV_B32(inst, true); return;
 		case O::V_MOVRELS_B32: V_MOVRELS_B32(inst); return;
 		case O::V_MOVRELD_B32: V_MOVRELD_B32(inst); return;
+		case O::V_MOVRELSD_B32: V_MOVRELSD(inst, false, false); return;
+		case O::V_MOVRELSD_2_B32: V_MOVRELSD(inst, true, false); return;
+		case O::V_SWAPREL_B32: V_MOVRELSD(inst, true, true); return;
 		case O::V_READFIRSTLANE_B32: V_READFIRSTLANE_B32(inst); return;
 		case O::V_READLANE_B32: V_READLANE_B32(inst); return;
 		case O::V_WRITELANE_B32: V_WRITELANE_B32(inst); return;
@@ -497,6 +500,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_SQRT_F64: return FloatUnary(inst, IR::ValueOpcode::FPSqrt64);
 		case O::V_RSQ_F64: return V_RSQ_F64(inst);
 		case O::V_LDEXP_F64: return V_LDEXP_F64(inst);
+		case O::V_TRIG_PREOP_F64: return V_TRIG_PREOP_F64(inst);
 		case O::V_MUL_LEGACY_F32: return V_MUL_LEGACY(inst, false, false);
 		case O::V_MAC_LEGACY_F32: return V_MUL_LEGACY(inst, true, true);
 		case O::V_MAD_LEGACY_F32: return V_MUL_LEGACY(inst, true, false);
@@ -673,6 +677,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_DOT8_U32_U4: return V_DOT_32(inst, 4u, false, false);
 		case O::V_SAD_U32: return V_SAD_U32(inst);
 		case O::V_MSAD_U8: return V_MSAD_U8(inst);
+		case O::V_QSAD_PK_U16_U8: return V_QSAD(inst, false, true);
+		case O::V_MQSAD_PK_U16_U8: return V_QSAD(inst, true, true);
+		case O::V_MQSAD_U32_U8: return V_QSAD(inst, true, false);
 		case O::V_ADD3_U32: return Integer3(inst, IR::ValueOpcode::IAdd32, IR::ValueOpcode::IAdd32);
 		case O::V_BCNT_U32_B32: return V_BCNT_U32_B32(inst);
 		case O::V_MBCNT_LO_U32_B32: return V_MBCNT_U32_B32(inst, true);

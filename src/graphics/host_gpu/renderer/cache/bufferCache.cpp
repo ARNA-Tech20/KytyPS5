@@ -229,6 +229,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                          PageManager& page_manager, TextureCache& texture_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
+      m_address_writes(graphics, scheduler, *this, texture_cache),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
@@ -734,6 +735,51 @@ void BufferCache::RunGarbageCollector() {
 		Unregister(id);
 		m_slot_buffers.erase(id);
 	}
+}
+
+void BufferCache::WriteRuns(std::span<const std::pair<uint64_t, uint64_t>> runs,
+                            std::span<const uint8_t>                       bytes) {
+	if (runs.empty()) {
+		return;
+	}
+	const auto source =
+	    UploadMemory(m_graphics, m_scheduler, m_staging_buffer, bytes.size(), 4,
+	                 vk::BufferUsageFlagBits::eTransferSrc,
+	                 [&](uint8_t* mapped, uint64_t) { std::ranges::copy(bytes, mapped); });
+	std::map<BufferId, std::vector<vk::BufferCopy>> copies;
+	uint64_t                                        done = 0;
+	for (auto [address, size]: runs) {
+		while (size != 0) {
+			// Runs can cross from one buffer to the next.
+			const auto id     = FindBuffer(address, 1);
+			auto&      buffer = m_slot_buffers[id];
+			const auto offset = buffer.Offset(address);
+			const auto chunk  = std::min(size, buffer.Size() - offset);
+			copies[id].emplace_back(source.second + done, offset, chunk);
+			done += chunk;
+			address += chunk;
+			size -= chunk;
+		}
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryRead |
+	                                                 vk::AccessFlagBits::eMemoryWrite,
+	                                .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+	                       1, &before, 0, nullptr, 0, nullptr);
+	for (const auto& [id, list]: copies) {
+		native.copyBuffer(source.first->Handle(), m_slot_buffers[id].Handle(),
+		                  static_cast<uint32_t>(list.size()), list.data());
+	}
+	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead |
+	                                                vk::AccessFlagBits::eMemoryWrite};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
 }
 
 void BufferCache::ProcessFaultBuffer() {

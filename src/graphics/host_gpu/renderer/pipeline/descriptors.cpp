@@ -37,6 +37,7 @@
 #include <mutex>
 #include <span>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -62,7 +63,8 @@ vk::DescriptorType NativeDescriptorType(BindingKind kind) {
 		case BindingKind::FaultBuffer:
 		case BindingKind::FlattenedSrt:
 		case BindingKind::ShaderData:
-		case BindingKind::SharedMemory: return vk::DescriptorType::eStorageBuffer;
+		case BindingKind::SharedMemory:
+		case BindingKind::AddressWrites: return vk::DescriptorType::eStorageBuffer;
 		case BindingKind::Count: EXIT("invalid native descriptor binding kind");
 	}
 	EXIT("invalid native descriptor binding kind");
@@ -876,6 +878,27 @@ void RenderExecutor::InvalidateWrittenImages(std::span<PreparedBindings* const> 
 			                              TextureCache::BufferWrite::Binding);
 		}
 	}
+	// The shaders that store through addresses, and the bases they start from.
+	std::vector<uint64_t> writers;
+	bool                  known_bases = true;
+	for (const auto* stage: stages) {
+		const auto& program = stage->runtime->module->info;
+		if (!program.has_address_writes) continue;
+		const auto& flat = stage->runtime->resources->flattened_srt;
+		const auto& user = stage->runtime->resources->user_data;
+		writers.push_back(program.shader_hash);
+		for (const auto [low, high]: program.info.store_bases) {
+			writers.push_back(flat[low] | uint64_t {flat[high]} << 32u);
+		}
+		for (const auto [low, high]: program.info.user_store_bases) {
+			writers.push_back(user[low] | uint64_t {user[high]} << 32u);
+		}
+		known_bases &= !program.info.unknown_store_base;
+	}
+	if (!writers.empty()) {
+		m_context.GetBufferCache().GetAddressWrites().Begin(
+		    XXH3_64bits(writers.data(), writers.size() * sizeof(uint64_t)), known_bases);
+	}
 }
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
@@ -1034,7 +1057,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_descriptor_images.resize(image_descriptor_count);
 	m_descriptor_writes.clear();
 	size_t image_cursor = 0;
-	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
+	std::array<vk::DescriptorBufferInfo, 3> address_buffers;
 
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
@@ -1117,6 +1140,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						                             : cache.GetFaultBuffer();
 						auto& view = address_buffers[kind == BindingKind::FaultBuffer];
 						view = {bda_buffer->Handle(), 0, bda_buffer->Size()};
+						write.pBufferInfo = &view;
+						break;
+					}
+					case BindingKind::AddressWrites: {
+						const auto* stores =
+						    m_context.GetBufferCache().GetAddressWrites().GetBuffer();
+						auto& view        = address_buffers[2];
+						view              = {stores->Handle(), 0, stores->Size()};
 						write.pBufferInfo = &view;
 						break;
 					}

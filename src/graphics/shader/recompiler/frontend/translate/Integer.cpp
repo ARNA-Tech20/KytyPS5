@@ -433,24 +433,71 @@ void Translator::V_SAD_U32(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), result);
 }
 
-void Translator::V_MSAD_U8(const Decoder::Instruction& inst) {
-	const auto lhs    = ReadU32(inst.src0);
-	const auto rhs    = ReadU32(inst.src1);
-	auto       result = ReadU32(inst.src2);
+// The sum of the differences of four bytes; masked, without the bytes whose reference is zero.
+static IR::U32 SumOfDifferences(IR::IREmitter& ir, IR::U32 bytes, IR::U32 references, bool masked,
+                                IR::U32 result) {
 	for (uint32_t offset = 0; offset < 32u; offset += 8u) {
 		const auto byte = [&](IR::U32 value) {
 			return IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
 			                       {value, IR::Value(offset), IR::Value(8u)}));
 		};
-		const auto reference = byte(rhs);
-		const auto difference =
-		    IR::U32(ir.Emit(IR::ValueOpcode::IAbs32, {ir.ISub(byte(lhs), reference)}));
-		// Bytes whose reference in src1 is zero do not contribute.
-		const auto masked = ir.Select(ir.INotEqual(reference, IR::U32(IR::Value(0u))), difference,
-		                              IR::U32(IR::Value(0u)));
-		result = ir.IAdd(result, masked);
+		const auto reference = byte(references);
+		auto       difference =
+		    IR::U32(ir.Emit(IR::ValueOpcode::IAbs32, {ir.ISub(byte(bytes), reference)}));
+		if (masked) {
+			difference = ir.Select(ir.INotEqual(reference, IR::U32(IR::Value(0u))), difference,
+			                       IR::U32(IR::Value(0u)));
+		}
+		result = ir.IAdd(result, difference);
 	}
-	WriteOperand(DestinationOperand(inst), result);
+	return result;
+}
+
+void Translator::V_MSAD_U8(const Decoder::Instruction& inst) {
+	const auto bytes      = ReadU32(inst.src0);
+	const auto references = ReadU32(inst.src1);
+	WriteOperand(DestinationOperand(inst),
+	             SumOfDifferences(ir, bytes, references, true, ReadU32(inst.src2)));
+}
+
+// Compares four bytes with those at four places of a seven-byte window, one byte apart.
+void Translator::V_QSAD(const Decoder::Instruction& inst, bool masked, bool packed) {
+	const auto             window     = ReadU32Pair(inst.src0);
+	const auto             references = ReadU32(inst.src1);
+	const auto             zero       = IR::U32(IR::Value(0u));
+	std::array<IR::U32, 4> sums;
+	for (uint32_t i = 0; i < 4u; i++) {
+		const auto bytes =
+		    i == 0u
+		        ? window[0]
+		        : ir.BitwiseOr(ir.ShiftRightLogical(window[0], IR::U32(IR::Value(i * 8u))),
+		                       ir.ShiftLeftLogical(window[1], IR::U32(IR::Value(32u - i * 8u))));
+		sums[i] = SumOfDifferences(ir, bytes, references, masked, zero);
+	}
+	if (!packed) {
+		// Four dwords, added to the four of the last source.
+		const bool registers = inst.src2.kind == Decoder::OperandKind::Vgpr ||
+		                       inst.src2.kind == Decoder::OperandKind::Sgpr;
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (registers || i == 0u) {
+				sums[i] = ir.IAdd(sums[i], ReadU32(OffsetOperand(inst.src2, i)));
+			}
+		}
+		for (uint32_t i = 0; i < 4u; i++) {
+			WriteOperand(OffsetOperand(inst.dst, i), sums[i]);
+		}
+		return;
+	}
+	const auto             accumulator = ReadU32Pair(inst.src2);
+	std::array<IR::U32, 2> result;
+	for (uint32_t i = 0; i < 2u; i++) {
+		const auto first  = ir.IAdd(sums[i * 2u], accumulator[i]);
+		const auto second = ir.IAdd(sums[i * 2u + 1u],
+		                            ir.ShiftRightLogical(accumulator[i], IR::U32(IR::Value(16u))));
+		result[i]         = IR::U32(ir.Emit(IR::ValueOpcode::BitFieldInsert,
+		                                    {first, second, IR::Value(16u), IR::Value(16u)}));
+	}
+	WriteU32Pair(inst.dst, result);
 }
 
 void Translator::S_BITSET_B32(const Decoder::Instruction& inst, bool set) {

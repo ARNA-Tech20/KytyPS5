@@ -81,7 +81,8 @@ TileManager::~TileManager() {
 TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
                                          uint64_t linear_capacity, const ImageInfo& info,
                                          uint32_t levels, uint64_t source_offset,
-                                         uint64_t target_offset) {
+                                         uint64_t                           target_offset,
+                                         std::span<const ImageInfo::Region> regions) {
 	levels = levels != 0 ? levels : info.resources.levels;
 	EXIT_IF(levels == 0 || levels > MaxMipLevels || levels > info.resources.levels ||
 	        tiled_capacity == 0 || linear_capacity == 0);
@@ -189,8 +190,35 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 		                      static_cast<uint32_t>(columns),
 		                      tail ? mip.tail_x : 0u,
 		                      tail ? mip.tail_y : 0u,
-		                      static_cast<uint32_t>(texels)};
+		                      static_cast<uint32_t>(texels),
+		                      0};
 		params.num_texels += static_cast<uint32_t>(texels);
+	}
+
+	if (!regions.empty()) {
+		// Each region is a level of its own, moved to its first layer and row.
+		EXIT_IF(tile || regions.size() > MaxMipLevels);
+		const auto whole  = params.mips;
+		params.num_texels = 0;
+		for (size_t i = 0; i < regions.size(); i++) {
+			const auto& region = regions[i];
+			EXIT_IF(region.level >= levels || region.first_row % block.block_height != 0);
+			auto& mip = params.mips[i] = whole[region.level];
+			mip.src_base +=
+			    region.first_layer * mip.tiled_slice_bytes +
+			    region.first_row / block.block_height * mip.blocks_per_row * block.block_size;
+			mip.dst_base +=
+			    region.first_layer * mip.slice_bytes + region.first_row * mip.pitch_bytes;
+			mip.height = region.rows;
+			// The place in a block depends on the coordinates in the whole image.
+			mip.first_slice = region.first_layer;
+			if (region.first_row != 0) {
+				mip.tail_y = region.first_row;
+			}
+			mip.num_texels = mip.width * region.rows * region.layers;
+			params.num_texels += mip.num_texels;
+		}
+		levels = static_cast<uint32_t>(regions.size());
 	}
 
 	const auto params_size =
@@ -314,7 +342,8 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
-                                        const ImageInfo& info) {
+                                        const ImageInfo&                   info,
+                                        std::span<const ImageInfo::Region> regions) {
 	if (!info.IsTiled()) {
 		const Result source {tiled, tiled_offset, info.data.size};
 		return info.GetColorTransform() == ColorTransform::None
@@ -322,7 +351,8 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
-	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
+	const auto tiling =
+	    Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0, regions);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
 	return {scratch.buffer, 0, linear_capacity};

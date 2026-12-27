@@ -43,7 +43,9 @@ public:
 	KYTY_CLASS_NO_COPY(TileManager);
 
 	// Consume scratch results before the next acquisition, or pass their buffer as input.
-	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info);
+	// With regions only those are written, at the place they have in the whole image.
+	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info,
+	                            std::span<const ImageInfo::Region> regions = {});
 	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, vk::Buffer tiled,
 	          uint64_t tiled_offset, uint64_t tiled_capacity, const ImageInfo& info,
 	          uint32_t levels = 0);
@@ -83,6 +85,7 @@ private:
 		uint32_t tail_x;
 		uint32_t tail_y;
 		uint32_t num_texels;
+		uint32_t first_slice; // Of a region: the place in a block can depend on it.
 	};
 	struct TilingParams {
 		uint32_t                      num_texels      = 0;
@@ -118,7 +121,8 @@ private:
 	                                             uint32_t max_groups) noexcept;
 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
 	                             const ImageInfo& info, uint32_t levels, uint64_t source_offset,
-	                             uint64_t target_offset);
+	                             uint64_t                           target_offset,
+	                             std::span<const ImageInfo::Region> regions = {});
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	                            const Tiling& tiling);

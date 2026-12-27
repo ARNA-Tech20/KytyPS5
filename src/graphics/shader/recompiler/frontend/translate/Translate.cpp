@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/shader/recompiler/frontend/decode/MemoryOps.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/shader.h"
 
@@ -882,6 +883,23 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			include_vector(inst.dst, 2u);
 			include_vector(inst.src2, 2u);
 			break;
+		case Decoder::Opcode::V_MQSAD_U32_U8:
+			include_vector(inst.dst, 4u);
+			include_vector(inst.src0, 2u);
+			include_vector(inst.src2, 4u);
+			break;
+		case Decoder::Opcode::V_QSAD_PK_U16_U8:
+		case Decoder::Opcode::V_MQSAD_PK_U16_U8:
+			include_vector(inst.dst, 2u);
+			include_vector(inst.src0, 2u);
+			include_vector(inst.src2, 2u);
+			break;
+		case Decoder::Opcode::FLAT_ATOMIC_CMPSWAP:
+		case Decoder::Opcode::FLAT_ATOMIC_FCMPSWAP:
+		case Decoder::Opcode::FLAT_ATOMIC_CMPSWAP_X2:
+		case Decoder::Opcode::FLAT_ATOMIC_FCMPSWAP_X2:
+			include_vector(inst.src2, 2u * inst.data_dwords);
+			break;
 		case Decoder::Opcode::V_LSHLREV_B64:
 		case Decoder::Opcode::V_LSHRREV_B64:
 		case Decoder::Opcode::V_ASHRREV_I64:
@@ -904,6 +922,7 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_RSQ_F64:
 		case Decoder::Opcode::V_SQRT_F64:
 		case Decoder::Opcode::V_FREXP_MANT_F64:
+		case Decoder::Opcode::V_TRIG_PREOP_F64:
 		case Decoder::Opcode::V_LDEXP_F64:
 		case Decoder::Opcode::V_FRACT_F64: include_vector(inst.dst, 2u); [[fallthrough]];
 		case Decoder::Opcode::V_CVT_I32_F64:
@@ -981,8 +1000,22 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			break;
 		default: break;
 	}
+	if (Decoder::IsFlatAtomicOpcode(inst.opcode)) {
+		include_vector(inst.src2, inst.data_dwords);
+	}
 	if (inst.family == Decoder::Family::DS) {
 		switch (inst.opcode) {
+			case Decoder::Opcode::DS_RSUB_U64:
+			case Decoder::Opcode::DS_RSUB_RTN_U64:
+			case Decoder::Opcode::DS_INC_U64:
+			case Decoder::Opcode::DS_INC_RTN_U64:
+			case Decoder::Opcode::DS_DEC_U64:
+			case Decoder::Opcode::DS_DEC_RTN_U64:
+			case Decoder::Opcode::DS_MIN_F64:
+			case Decoder::Opcode::DS_MIN_RTN_F64:
+			case Decoder::Opcode::DS_MAX_F64:
+			case Decoder::Opcode::DS_MAX_RTN_F64:
+			case Decoder::Opcode::DS_CONDXCHG32_RTN_B64:
 			case Decoder::Opcode::DS_ADD_U64:
 			case Decoder::Opcode::DS_OR_B64:
 			case Decoder::Opcode::DS_MAX_RTN_U64:
@@ -1005,6 +1038,12 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			case Decoder::Opcode::DS_WRITE_B64:
 			case Decoder::Opcode::DS_WRITE_B96:
 			case Decoder::Opcode::DS_WRITE_B128: include_vector(inst.src1, inst.data_dwords); break;
+			case Decoder::Opcode::DS_MSKOR_B64:
+			case Decoder::Opcode::DS_MSKOR_RTN_B64:
+			case Decoder::Opcode::DS_CMPST_F64:
+			case Decoder::Opcode::DS_CMPST_RTN_F64:
+			case Decoder::Opcode::DS_WRXCHG2_RTN_B64:
+			case Decoder::Opcode::DS_WRXCHG2ST64_RTN_B64:
 			case Decoder::Opcode::DS_CMPST_B64:
 			case Decoder::Opcode::DS_CMPST_RTN_B64:
 				include_vector(inst.src1, 2u);

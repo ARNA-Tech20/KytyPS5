@@ -273,6 +273,12 @@ static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset
 	cp.GetCtx().SetPolyOffset(offset);
 }
 
+// ArnaSX: a register this build does not know used to close the game.
+static void SkipRegister(const char* kind, uint32_t offset, uint32_t value) {
+	ReportSkipped(fmt::format("GPU register {} 0x{:x}", kind, offset),
+	              fmt::format("it is not known, value 0x{:08x}", value));
+}
+
 static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
 	auto cs_regs = cp.GetShCtx().GetCs().cs_regs;
 
@@ -338,9 +344,7 @@ static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_
 		case Pm4::COMPUTE_RESOURCE_LIMITS:
 		case Pm4::COMPUTE_TMPRING_SIZE:
 		case Pm4::COMPUTE_PACE_ID: break;
-		default:
-			EXIT("unsupported compute SH register 0x%08" PRIx32 " = 0x%08" PRIx32 "\n", cmd_offset,
-			     value);
+		default: SkipRegister("SH", cmd_offset, value); return;
 	}
 
 	cp.GetShCtx().SetCsShader(cs_regs);
@@ -614,7 +618,8 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 static uint8_t CopyDataDstToDma(uint32_t dst) {
 	switch (dst) {
 		case 2:
-		case 4: return 3;
+		case 4:
+		case 10: return 3;
 		case 6: return 1;
 		default: break;
 	}
@@ -1034,7 +1039,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 				}
 				continue;
 			}
-			EXIT("unknown cx reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
+			SkipRegister("CX", cmd_offset, value);
+			continue;
 		}
 
 		pfunc(cp, cmd_offset, value);
@@ -1059,8 +1065,6 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect SH registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
-
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
@@ -1071,23 +1075,15 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 		}
 
 		if (cmd_offset >= Pm4::SH_NUM) {
-			EXIT("unsupported indirect SH register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
-			     "), value = 0x%08" PRIx32 "\n",
-			     cmd_offset, raw_cmd_offset, value);
+			SkipRegister("SH", raw_cmd_offset, value);
+			continue;
 		}
 
 		auto pfunc = g_hw_sh_indirect_func[cmd_offset];
 
 		if (pfunc == nullptr) {
-			LOGF("unknown indirect SH register: index=%" PRIu32 "/%" PRIu32 ", regs=0x%016" PRIx64
-			     ", offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-			     i, indirect_num_dw, indirect_address, cmd_offset, value);
-			auto* dump_regs = indirect_buffer - i * 2;
-			for (uint32_t j = 0; j < indirect_num_dw && j < 16; j++) {
-				LOGF("\t sh_indirect[%" PRIu32 "] offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-				     j, dump_regs[j * 2], dump_regs[j * 2 + 1]);
-			}
-			EXIT("unknown sh reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
+			SkipRegister("SH", cmd_offset, value);
+			continue;
 		}
 
 		pfunc(cp, cmd_offset, value);
@@ -1121,20 +1117,15 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 			continue;
 		}
 		if (cmd_offset >= Pm4::UC_NUM) {
-			EXIT("unsupported indirect UC register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
-			     "), value = 0x%08" PRIx32 "\n",
-			     cmd_offset, raw_cmd_offset, value);
+			SkipRegister("UC", raw_cmd_offset, value);
+			continue;
 		}
 
 		auto pfunc = g_hw_uc_indirect_func[cmd_offset & (Pm4::UC_NUM - 1)];
 
 		if (pfunc == nullptr) {
-			auto* dump_regs = indirect_buffer - i * 2;
-			for (uint32_t j = 0; j < indirect_num_dw && j < 16; j++) {
-				LOGF("\t uc_indirect[%" PRIu32 "] offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-				     j, dump_regs[j * 2], dump_regs[j * 2 + 1]);
-			}
-			EXIT("unknown uc reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
+			SkipRegister("UC", cmd_offset, value);
+			continue;
 		}
 		pfunc(cp, cmd_offset, value);
 	}
@@ -1160,6 +1151,47 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 	EXIT("unknown custom code at 0x%05" PRIx32 ": 0x%02" PRIx32 "\n", num_dw - dw, r);
 
 	return 0;
+}
+
+// Cache maintenance, which the renderer's barriers replace, and registers without an effect here.
+KYTY_CP_OP_PARSER(CpOpIgnore) {
+	return KYTY_PM4_LEN(cmd_id) - 1u;
+}
+
+KYTY_CP_OP_PARSER(CpOpAtomicMem) {
+	KYTY_PROFILER_FUNCTION();
+
+	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 9u);
+
+	const auto address = buffer[1] | (static_cast<uint64_t>(buffer[2]) << 32u);
+	const auto data    = buffer[3] | (static_cast<uint64_t>(buffer[4]) << 32u);
+	const auto compare = buffer[5] | (static_cast<uint64_t>(buffer[6]) << 32u);
+	// Bit 6 selects the opcodes without a return value, which nothing reads here.
+	const auto op   = buffer[0] & 0x1fu;
+	const bool loop = ((buffer[0] >> 8u) & 0x3u) == 1u;
+	if ((buffer[0] & 0x20u) != 0) {
+		cp.AtomicMem(op, reinterpret_cast<uint64_t*>(address), data, compare, loop);
+	} else {
+		cp.AtomicMem(op, reinterpret_cast<uint32_t*>(address), static_cast<uint32_t>(data),
+		             static_cast<uint32_t>(compare), loop);
+	}
+
+	return 8;
+}
+
+// The older form of DMA_DATA, with the selectors beside the high bits of the source.
+KYTY_CP_OP_PARSER(CpOpCpDma) {
+	KYTY_PROFILER_FUNCTION();
+
+	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 6u);
+	EXIT_NOT_IMPLEMENTED((buffer[4] & 0x0c000000u) != 0); // Register addresses.
+
+	const auto src = buffer[0] | (static_cast<uint64_t>(buffer[1] & 0xffffu) << 32u);
+	const auto dst = buffer[2] | (static_cast<uint64_t>(buffer[3] & 0xffffu) << 32u);
+	cp.DmaData(static_cast<uint8_t>((buffer[1] >> 20u) & 0x3u), dst,
+	           static_cast<uint8_t>((buffer[1] >> 29u) & 0x3u), src, buffer[4] & 0x03ffffffu);
+
+	return 5;
 }
 
 KYTY_CP_OP_PARSER(CpOpNumInstances) {
@@ -1223,14 +1255,13 @@ KYTY_CP_OP_PARSER(CpOpMemSemaphore) {
 // Writes each value of a SET_*_REG packet to the next register, as the hardware does.
 template <typename Table>
 static uint32_t SetRegisters(CommandProcessor& cp, const Table& table, uint32_t cmd_id,
-                             uint32_t cmd_offset, const uint32_t* values, uint32_t position) {
+                             uint32_t cmd_offset, const uint32_t* values, const char* kind) {
 	const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
 	for (uint32_t i = 0; i < num_values; i++) {
 		const auto offset = cmd_offset + i;
 		if (offset >= std::size(table) || table[offset] == nullptr) {
-			EXIT("unknown register\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32
-			     "\n\tcmd_offset = %08" PRIx32 "\n",
-			     position, cmd_id, offset);
+			SkipRegister(kind, offset, values[i]);
+			continue;
 		}
 		table[offset](cp, offset, values[i]);
 	}
@@ -1246,7 +1277,7 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 		return 2;
 	}
 
-	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
+	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, "CX");
 }
 
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
@@ -1262,7 +1293,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	auto pfunc = g_hw_sh_func[cmd_offset];
 
 	if (pfunc == nullptr) {
-		return SetRegisters(cp, g_hw_sh_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
+		return SetRegisters(cp, g_hw_sh_indirect_func, cmd_id, cmd_offset, buffer + 1, "SH");
 	}
 
 	auto s = pfunc(cp, cmd_id, cmd_offset, buffer + 1, dw);
@@ -1278,7 +1309,8 @@ static uint32_t CpFlip(CommandProcessor& cp, uint32_t user_data_r, const uint32_
 	                     block[3] != KYTY_PM4(6, Pm4::IT_WRITE_DATA, user_data_r) ||
 	                     block[9] != KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0u));
 
-	const auto tag = block[1];
+	const Common::FatalScope fatal; // The game waits for its flips.
+	const auto               tag = block[1];
 	cp.WriteBackImages();
 	cp.Flip(static_cast<int>(block[16]), static_cast<int32_t>(tag << 24u) >> 27,
 	        static_cast<int>((tag >> 8u) & 0xfu),
@@ -1291,6 +1323,7 @@ static uint32_t CpWaitFlipDone(CommandProcessor& cp, const uint32_t* block, uint
 	EXIT_NOT_IMPLEMENTED(remaining_dw < Pm4::WAIT_FLIP_DONE_PACKET_DW);
 
 	if (block[2] == KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0u)) {
+		const Common::FatalScope fatal;
 		cp.WaitFlipDone(
 		    reinterpret_cast<const uint64_t*>(block[4] | (static_cast<uint64_t>(block[5]) << 32u)));
 	}
@@ -1330,7 +1363,7 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
-	return SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
+	return SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, "UC");
 }
 
 template <typename T>

@@ -76,8 +76,9 @@ public:
 	                                        uint32_t packed_clear);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
 	// The bytes a GPU buffer write is about to change. A copy or fill writes its whole range, while
-	// a shader binding only bounds where the shader may write.
-	enum class BufferWrite { Range, Binding };
+	// a shader binding only bounds where the shader may write. Pages hold bytes a shader writes,
+	// and others it does not.
+	enum class BufferWrite { Range, Binding, Pages };
 	// Hands the images under a GPU buffer write over to the buffer: contents only the image holds
 	// move there first, and the next use of the image reads the buffer. Call before the write's
 	// buffers are obtained.

@@ -10,6 +10,7 @@ Vulkan device (lavapipe works).
 - `run.sh <shader_recompiler_compute_tests> instructions|waves [seed]` runs them through the
   recompiler (`--programs`) and prints what differs.
 
-Known differences: `v_cvt_f32_f64` saturates an overflow to the largest float and flushes denormal results, `v_pk_min_f16` and
-`v_pk_max_f16` return a quieted signaling NaN, and a device without a fused multiply-add can
-overflow in the `fdiv32` sequence.
+Known differences: `v_cvt_f32_f64` saturates an overflow to the largest float and flushes denormal
+results, `v_pk_min_f16` and `v_pk_max_f16` return a quieted signaling NaN, `v_ldexp_f32` follows the
+host's `Ldexp` for exponents out of its range (lavapipe gives a NaN for an infinity), and a device
+without a fused multiply-add can overflow in the `fdiv32` sequence.

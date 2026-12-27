@@ -204,9 +204,8 @@ IR::F64 Translator::Float64Constant(uint64_t bits) {
 	return IR::F64(ir.Emit(IR::ValueOpcode::BitCastF64U64, {IR::Value(bits)}));
 }
 
-void Translator::V_LDEXP_F64(const Decoder::Instruction& inst) {
-	auto value    = IR::F64(ReadOperand(inst.src0, IR::Type::F64));
-	auto exponent = ReadU32(inst.src1);
+// value * 2^exponent.
+IR::F64 Translator::ScaleF64(IR::F64 value, IR::U32 exponent) {
 	// Three steps cover the whole exponent range, denormals included.
 	for (uint32_t step = 0; step < 3u; step++) {
 		const auto part = IR::U32(ir.Emit(
@@ -221,7 +220,62 @@ void Translator::V_LDEXP_F64(const Decoder::Instruction& inst) {
 		value    = IR::F64(ir.Emit(IR::ValueOpcode::FPMul64, {value, power}));
 		exponent = ir.ISub(exponent, part);
 	}
-	WriteOperand(DestinationOperand(inst), value);
+	return value;
+}
+
+void Translator::V_LDEXP_F64(const Decoder::Instruction& inst) {
+	const auto value    = IR::F64(ReadOperand(inst.src0, IR::Type::F64));
+	const auto exponent = ReadU32(inst.src1);
+	WriteOperand(DestinationOperand(inst), ScaleF64(value, exponent));
+}
+
+// The part of 2 / PI that matters for an angle as large as the first source, 53 bits of it for
+// each segment.
+void Translator::V_TRIG_PREOP_F64(const Decoder::Instruction& inst) {
+	static constexpr std::array<uint32_t, 38> TwoByPi = {
+	    0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u, 0xfe5163abu,
+	    0xdebbc561u, 0xb7246e3au, 0x424dd2e0u, 0x06492eeau, 0x09d1921cu, 0xfe1deb1cu, 0xb129a73eu,
+	    0xe88235f5u, 0x2ebb4484u, 0xe99c7026u, 0xb45f7e41u, 0x3991d639u, 0x835339f4u, 0x9c845f8bu,
+	    0xbdf9283bu, 0x1ff897ffu, 0xde05980fu, 0xef2f118bu, 0x5a0a6d1fu, 0x6d367ecfu, 0x27cb09b7u,
+	    0x4f463f66u, 0x9e5fea2du, 0x7527bac7u, 0xebe5f17bu, 0x3d0739f7u, 0x8a5292eau, 0x6bfb5fb1u,
+	    0x1f8d5d08u, 0x56033046u, 0xfc7b6babu,
+	};
+	const auto imm   = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto angle = ExtractU64(
+	    IR::U64(ir.Emit(IR::ValueOpcode::BitCastU64F64, {ReadOperand(inst.src0, IR::Type::F64)})));
+	const auto exponent = IR::U32(
+	    ir.Emit(IR::ValueOpcode::BitFieldUExtract, {angle[1], IR::Value(20u), IR::Value(11u)}));
+	const auto segment = ir.BitwiseAnd(ReadU32(inst.src1), imm(31u));
+	const auto extra =
+	    IR::U32(ir.Emit(IR::ValueOpcode::SMax32, {ir.ISub(exponent, imm(1077u)), IR::Value(0u)}));
+	const auto shift = ir.IAdd(ir.IMul(segment, imm(53u)), extra);
+	const auto index = ir.ShiftRightLogical(shift, imm(5u));
+	const auto bit   = ir.BitwiseAnd(shift, imm(31u));
+
+	// Three words from the table, zero past its end.
+	std::array<IR::U32, 3> words {imm(0u), imm(0u), imm(0u)};
+	for (uint32_t i = 0; i + 2u < TwoByPi.size(); i++) {
+		const auto here = ir.IEqual(index, imm(i));
+		for (uint32_t word = 0; word < 3u; word++) {
+			words[word] = ir.Select(here, imm(TwoByPi[i + word]), words[word]);
+		}
+	}
+	const auto shifted = [&](IR::U32 high, IR::U32 low) {
+		// A shift by 32 in two parts, which shifts by nothing when the bit is zero.
+		const auto rest =
+		    ir.ShiftRightLogical(ir.ShiftRightLogical(low, imm(1u)), ir.ISub(imm(31u), bit));
+		return ir.BitwiseOr(ir.ShiftLeftLogical(high, bit), rest);
+	};
+	// Their first 53 bits: 32 and 21.
+	const auto upper = ir.Emit(IR::ValueOpcode::ConvertF64U32, {shifted(words[0], words[1])});
+	const auto lower = ir.Emit(IR::ValueOpcode::ConvertF64U32,
+	                           {ir.ShiftRightLogical(shifted(words[1], words[2]), imm(11u))});
+	const auto bits  = IR::F64(
+        ir.Emit(IR::ValueOpcode::FPAdd64,
+	             {ir.Emit(IR::ValueOpcode::FPMul64, {upper, Float64Constant(0x4140000000000000ull)}),
+	              lower}));
+	const auto bias = ir.Select(ir.ULessThan(imm(1967u), exponent), imm(128u - 53u), imm(0u - 53u));
+	WriteOperand(DestinationOperand(inst), ScaleF64(bits, ir.ISub(bias, shift)));
 }
 
 void Translator::V_RSQ_F64(const Decoder::Instruction& inst) {

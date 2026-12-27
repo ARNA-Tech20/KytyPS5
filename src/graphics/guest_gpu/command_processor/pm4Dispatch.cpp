@@ -73,6 +73,12 @@ constexpr auto MakeOpcodeDispatchTable() {
 	table[Pm4::IT_MEM_SEMAPHORE]             = CpOpMemSemaphore;
 	table[Pm4::IT_REWIND]                    = CpOpRewind;
 	table[Pm4::IT_PRIME_UTCL2]               = CpOpNop;
+	table[Pm4::IT_ATOMIC_MEM]                = CpOpAtomicMem;
+	table[Pm4::IT_CP_DMA]                    = CpOpCpDma;
+	table[Pm4::IT_CONTEXT_CONTROL]           = CpOpIgnore;
+	table[Pm4::IT_SURFACE_SYNC]              = CpOpIgnore;
+	table[Pm4::IT_SET_CONFIG_REG]            = CpOpIgnore;
+	table[Pm4::IT_SET_QUEUE_REG]             = CpOpIgnore;
 	table[Pm4::IT_SET_CONTEXT_REG]           = CpOpSetContextReg;
 	table[Pm4::IT_SET_SH_REG]                = CpOpSetShaderReg;
 	table[Pm4::IT_SET_UCONFIG_REG]           = CpOpSetUconfigReg;
@@ -104,6 +110,14 @@ constexpr auto MakeKeepsDrawWindowTable() {
 	return table;
 }
 
+// Commands the game waits for: without them it would stop with nothing on the screen to say why.
+constexpr auto MakeRequiredTable() {
+	std::array<bool, 256> table {};
+	table[Pm4::IT_RELEASE_MEM]   = true;
+	table[Pm4::IT_MEM_SEMAPHORE] = true;
+	return table;
+}
+
 constexpr auto MakeCustomOpcodeDispatchTable() {
 	std::array<cp_op_parser_func_t, Pm4::R_NUM> table {};
 
@@ -121,6 +135,7 @@ constinit const std::array<hw_sh_parser_func_t, Pm4::SH_NUM> g_hw_sh_func =
     MakeShaderDispatchTable();
 constinit const std::array<cp_op_parser_func_t, 256> g_cp_op_func = MakeOpcodeDispatchTable();
 constinit const std::array<bool, 256> g_cp_op_keeps_draw_window = MakeKeepsDrawWindowTable();
+constinit const std::array<bool, 256> g_cp_op_required            = MakeRequiredTable();
 constinit const std::array<cp_op_parser_func_t, Pm4::R_NUM> g_cp_op_custom_func =
     MakeCustomOpcodeDispatchTable();
 

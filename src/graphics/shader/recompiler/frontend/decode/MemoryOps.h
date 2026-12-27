@@ -13,6 +13,8 @@ void DecodeMtbuf(uint32_t pc, std::span<const uint32_t> code, uint32_t word_inde
                  Instruction& inst);
 void DecodeFlat(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index,
                 Instruction& inst);
+[[nodiscard]] bool IsFlatAtomicOpcode(Opcode opcode);
+
 void DecodeDs(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index, Instruction& inst);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Decoder

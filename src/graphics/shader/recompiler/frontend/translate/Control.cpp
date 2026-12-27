@@ -397,20 +397,11 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
 }
 
-void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
-	if (inst.dst.kind != Decoder::OperandKind::Vgpr ||
-	    inst.src0.kind != Decoder::OperandKind::Vgpr) {
-		EXIT("V_MOVRELS_B32 requires VGPR source and destination at pc 0x%08x", inst.pc);
-	}
-	if (inst.dst.sdwa_sel != 6u || inst.dst.omod != 0u || inst.dst.clamp ||
-	    inst.src0.sdwa_sel != 6u || inst.src0.sdwa_sext || inst.src0.negate || inst.src0.absolute ||
-	    inst.src0.dpp) {
-		EXIT("V_MOVRELS_B32 modifiers are not implemented at pc 0x%08x", inst.pc);
-	}
-	const auto base = inst.src0.reg;
-	const auto m0   = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
-	// A binary search on M0 over the candidates, then v0 for an M0 past them. Each select tests M0
-	// against its upper half's first index, so a bound on M0 rules out the halves above it.
+// The VGPR `index` places after `base`; v0 when that is past the last one.
+IR::U32 Translator::ReadIndexedVgpr(uint32_t base, IR::U32 m0) {
+	// A binary search on the index over the candidates, then v0 for one past them. Each select
+	// tests it against its upper half's first index, so a bound on it rules out the halves above
+	// it.
 	std::vector<IR::U32> level;
 	for (uint32_t index = base; index < current_vector_limit; index++) {
 		level.push_back(ir.GetVectorReg(static_cast<IR::VectorReg>(index)));
@@ -427,22 +418,11 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 		}
 		level.resize((level.size() + 1) / 2);
 	}
-	WriteOperand(DestinationOperand(inst), level[0]);
+	return level[0];
 }
 
-void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
-	if (inst.dst.kind != Decoder::OperandKind::Vgpr) {
-		EXIT("V_MOVRELD_B32 requires VGPR destination at pc 0x%08x", inst.pc);
-	}
-	if (inst.dst.sdwa_sel != 6u || inst.dst.omod != 0u || inst.dst.clamp ||
-	    inst.src0.sdwa_sel != 6u || inst.src0.sdwa_sext || inst.src0.negate || inst.src0.absolute ||
-	    inst.src0.dpp) {
-		EXIT("V_MOVRELD_B32 modifiers are not implemented at pc 0x%08x", inst.pc);
-	}
-	const auto base  = inst.dst.reg;
-	const auto value = ReadU32(inst.src0);
-	const auto m0    = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
-	const auto exec  = ir.GetExec();
+void Translator::WriteIndexedVgpr(uint32_t base, IR::U32 m0, IR::U32 value) {
+	const auto exec = ir.GetExec();
 	// Between its first lane write and last lane read a VGPR holds spilled SGPRs, which no
 	// indexed register tuple overlaps, so the first such VGPR above the base ends the tuple.
 	for (uint32_t index = base; index < current_vector_limit; index++) {
@@ -456,6 +436,130 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 		const auto write = ir.LogicalAnd(exec, match);
 		ir.SetVectorReg(reg, ir.Select(write, value, ir.GetVectorReg(reg)));
 	}
+}
+
+void Translator::V_MOVRELSD(const Decoder::Instruction& inst, bool two_indices, bool swap) {
+	if (inst.dst.kind != Decoder::OperandKind::Vgpr ||
+	    inst.src0.kind != Decoder::OperandKind::Vgpr) {
+		EXIT("%s requires VGPR operands at pc 0x%08x", Decoder::InstructionToString(inst).c_str(),
+		     inst.pc);
+	}
+	if (inst.dst.sdwa_sel != 6u || inst.dst.omod != 0u || inst.dst.clamp ||
+	    inst.src0.sdwa_sel != 6u || inst.src0.sdwa_sext || inst.src0.negate || inst.src0.absolute ||
+	    inst.src0.dpp) {
+		EXIT("modifiers of %s are not implemented", Decoder::InstructionToString(inst).c_str());
+	}
+	const auto m0    = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
+	const auto field = [&](uint32_t offset) {
+		return two_indices ? IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+		                                     {m0, IR::Value(offset), IR::Value(10u)}))
+		                   : m0;
+	};
+	const auto source = field(0u), destination = field(16u);
+	const auto value = ReadIndexedVgpr(inst.src0.reg, source);
+	if (swap) {
+		const auto other = ReadIndexedVgpr(inst.dst.reg, destination);
+		WriteIndexedVgpr(inst.src0.reg, source, other);
+	}
+	WriteIndexedVgpr(inst.dst.reg, destination, value);
+}
+
+// S_MOVRELS, S_MOVRELD and S_MOVRELSD_2: SGPRs picked by M0.
+void Translator::S_MOVREL(const Decoder::Instruction& inst) {
+	using O           = Decoder::Opcode;
+	const bool wide   = inst.opcode == O::S_MOVRELS_B64 || inst.opcode == O::S_MOVRELD_B64;
+	const bool both   = inst.opcode == O::S_MOVRELSD_2_B32;
+	const bool source = both || inst.opcode == O::S_MOVRELS_B32 || inst.opcode == O::S_MOVRELS_B64;
+	const bool target = both || !source;
+	const auto m0     = ir.GetM0();
+	const auto field  = [&](uint32_t offset) {
+        return both ? IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+		                               {m0, IR::Value(offset), IR::Value(10u)}))
+		             : m0;
+	};
+	std::array<IR::U32, 2> value;
+	if (source) {
+		if (inst.src0.kind != Decoder::OperandKind::Sgpr) {
+			EXIT("%s needs an SGPR to start from", Decoder::InstructionToString(inst).c_str());
+		}
+		const auto index = field(0u);
+		for (uint32_t word = 0; word < (wide ? 2u : 1u); word++) {
+			// s0 for an index past the last register.
+			std::vector<IR::U32> level;
+			for (uint32_t reg = inst.src0.reg + word; reg < IR::NumScalarRegs; reg++) {
+				level.push_back(ir.GetScalarReg(static_cast<IR::ScalarReg>(reg)));
+			}
+			level.push_back(ir.GetScalarReg(static_cast<IR::ScalarReg>(word)));
+			for (uint32_t span = 1u; level.size() > 1u; span <<= 1u) {
+				for (uint32_t i = 1u; i < level.size(); i += 2u) {
+					const auto upper = ir.ULessThan(IR::U32(IR::Value(i * span - 1u)), index);
+					upper.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true});
+					level[i / 2] = ir.Select(upper, level[i], level[i - 1]);
+				}
+				if (level.size() % 2u != 0u) {
+					level[level.size() / 2] = level.back();
+				}
+				level.resize((level.size() + 1) / 2);
+			}
+			value[word] = level[0];
+		}
+	} else if (wide) {
+		value = ReadU32Pair(inst.src0);
+	} else {
+		value[0] = ReadU32(inst.src0);
+	}
+	if (!target) {
+		if (wide) {
+			WriteU32Pair(inst.dst, value);
+		} else {
+			WriteOperand(inst.dst, value[0]);
+		}
+		return;
+	}
+	if (inst.dst.kind != Decoder::OperandKind::Sgpr) {
+		EXIT("%s needs an SGPR to start from", Decoder::InstructionToString(inst).c_str());
+	}
+	const auto index = field(16u);
+	for (uint32_t reg = inst.dst.reg; reg < IR::NumScalarRegs; reg++) {
+		Decoder::Operand operand;
+		operand.kind      = Decoder::OperandKind::Sgpr;
+		operand.reg       = reg;
+		auto       result = ReadRawU32(operand);
+		const auto place  = reg - inst.dst.reg;
+		for (uint32_t word = 0; word < (wide ? 2u : 1u) && word <= place; word++) {
+			const auto match = ir.IEqual(index, IR::U32(IR::Value(place - word)));
+			match.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true});
+			result = ir.Select(match, value[word], result);
+		}
+		WriteRawU32(operand, result);
+	}
+}
+
+void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
+	if (inst.dst.kind != Decoder::OperandKind::Vgpr ||
+	    inst.src0.kind != Decoder::OperandKind::Vgpr) {
+		EXIT("V_MOVRELS_B32 requires VGPR source and destination at pc 0x%08x", inst.pc);
+	}
+	if (inst.dst.sdwa_sel != 6u || inst.dst.omod != 0u || inst.dst.clamp ||
+	    inst.src0.sdwa_sel != 6u || inst.src0.sdwa_sext || inst.src0.negate || inst.src0.absolute ||
+	    inst.src0.dpp) {
+		EXIT("V_MOVRELS_B32 modifiers are not implemented at pc 0x%08x", inst.pc);
+	}
+	const auto m0 = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
+	WriteOperand(DestinationOperand(inst), ReadIndexedVgpr(inst.src0.reg, m0));
+}
+
+void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
+	if (inst.dst.kind != Decoder::OperandKind::Vgpr) {
+		EXIT("V_MOVRELD_B32 requires VGPR destination at pc 0x%08x", inst.pc);
+	}
+	if (inst.dst.sdwa_sel != 6u || inst.dst.omod != 0u || inst.dst.clamp ||
+	    inst.src0.sdwa_sel != 6u || inst.src0.sdwa_sext || inst.src0.negate || inst.src0.absolute ||
+	    inst.src0.dpp) {
+		EXIT("V_MOVRELD_B32 modifiers are not implemented at pc 0x%08x", inst.pc);
+	}
+	const auto value = ReadU32(inst.src0);
+	WriteIndexedVgpr(inst.dst.reg, ReadU32(ConditionOperand(Decoder::OperandKind::M0)), value);
 }
 
 void Translator::V_READFIRSTLANE_B32(const Decoder::Instruction& inst) {

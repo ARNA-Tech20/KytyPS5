@@ -112,10 +112,27 @@ public:
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
+		m_buffer_modified       = true;
+		m_buffer_modified_bytes = {};
+		HeapChanged();
+	}
+	// ArnaSX: only these bytes of the image are newer in the buffer, unless more already are.
+	void MarkBufferModified(uint64_t begin, uint64_t end) noexcept {
+		if (!m_buffer_modified) {
+			m_buffer_modified_bytes = {begin, end};
+		} else if (m_buffer_modified_bytes.second != 0) {
+			m_buffer_modified_bytes = {std::min(m_buffer_modified_bytes.first, begin),
+			                           std::max(m_buffer_modified_bytes.second, end)};
+		}
 		m_buffer_modified = true;
 		HeapChanged();
 	}
-	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
+	void ClearBufferModified() noexcept { m_buffer_modified = false; }
+	// The bytes the next refresh has to read again; the end is zero when it can be any.
+	[[nodiscard]] std::pair<uint64_t, uint64_t> StaleBytes() const noexcept {
+		return m_buffer_modified && !IsCpuDirty() ? m_buffer_modified_bytes
+		                                          : std::pair<uint64_t, uint64_t> {};
+	}
 
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const noexcept {
 		return info.data.address < address + size && address < info.data.End();
@@ -190,6 +207,7 @@ private:
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;
+	std::pair<uint64_t, uint64_t> m_buffer_modified_bytes; // From the start of the image
 	bool              m_maybe_overwritten = false;
 };
 

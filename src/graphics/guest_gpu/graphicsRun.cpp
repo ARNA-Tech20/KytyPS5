@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -20,17 +21,18 @@
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
-#include <string>
-#include <fmt/format.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
 #include <deque>
+#include <fmt/format.h>
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -274,6 +276,43 @@ template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, 
 template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, uint64_t, uint64_t,
                                                      uint32_t);
 
+template <typename T>
+void CommandProcessor::AtomicMem(uint32_t op, T* address, T data, T compare, bool loop) {
+	if (address == nullptr || (reinterpret_cast<uint64_t>(address) & (sizeof(T) - 1u)) != 0) {
+		EXIT("invalid address of a memory atomic: %p\n", static_cast<const void*>(address));
+	}
+	using Signed      = std::make_signed_t<T>;
+	const auto result = [&](T old) -> T {
+		switch (op) {
+			case 0x07: return data;
+			case 0x08: return old == compare ? data : old;
+			case 0x0f: return old + data;
+			case 0x10: return old - data;
+			case 0x11: return static_cast<T>(std::min<Signed>(old, data));
+			case 0x12: return std::min(old, data);
+			case 0x13: return static_cast<T>(std::max<Signed>(old, data));
+			case 0x14: return std::max(old, data);
+			case 0x15: return old & data;
+			case 0x16: return old | data;
+			case 0x17: return old ^ data;
+			case 0x18: return old >= data ? 0 : old + 1;
+			case 0x19: return old == 0 || old > data ? data : old - 1;
+			default: EXIT("unsupported memory atomic 0x%02" PRIx32 "\n", op);
+		}
+	};
+	std::atomic_ref<T> memory(*address);
+	T                  old = memory.load();
+	while (!memory.compare_exchange_weak(old, result(old))) {
+	}
+	// A compare and swap in the loop mode holds the queue until it has swapped.
+	if (op == 0x08 && loop && old != compare) {
+		SuspendPm4();
+	}
+}
+
+template void CommandProcessor::AtomicMem<uint32_t>(uint32_t, uint32_t*, uint32_t, uint32_t, bool);
+template void CommandProcessor::AtomicMem<uint64_t>(uint32_t, uint64_t*, uint64_t, uint64_t, bool);
+
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
@@ -294,12 +333,14 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		case 2:
 		case 4:
 		case 5:
-		case 6: break;
+		case 6:
+		case 10: break; // Memory without the GL2 cache.
 		default: EXIT("unsupported writeData destination selector 0x%02" PRIx32 "\n", dst_sel);
 	}
 
 	// A GDS destination is a 16-bit DWORD offset.
 	if (dst_sel == 6) {
+		const Common::FatalScope fatal;
 		for (uint32_t i = 0; i < dw_num; i++, dst += !write_one_address) {
 			m_renderer.GetBufferCache().FillBuffer((dst & 0xffffu) * 4u, 4u, src[i], true);
 		}
@@ -377,6 +418,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	}
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
+		const Common::FatalScope fatal; // The caches cannot be left half done.
 		buffer_cache.FillBuffer(
 		    dst_address_or_offset, num_bytes,
 		    static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu), dst_gds);
@@ -389,6 +431,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	if (src_gds && dst_gds) {
 		EXIT("unsupported dmaData GDS-to-GDS copy\n");
 	}
+	const Common::FatalScope fatal;
 	buffer_cache.CopyBuffer(dst_address_or_offset, src_address_or_offset_or_immediate, num_bytes,
 	                        dst_gds, src_gds);
 }
@@ -618,6 +661,22 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		auto handler = g_cp_op_func[opcode];
 
+		// ArnaSX: a command this build does not support is left out, and the game goes on. Its
+		// header still says where the next one starts; without a valid header the buffer cannot be
+		// followed.
+		const bool can_skip =
+		    (packet_header >> 30u) == 3u && KYTY_PM4_LEN(packet_header) <= remaining_dw;
+		const auto skip = [&](std::string_view reason) {
+			ReportSkipped(fmt::format("GPU command 0x{:02x}", opcode), reason);
+			execution.m_next_buffer = {};
+			cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+			execution.m_made_progress = true;
+		};
+
+		if (handler == nullptr && can_skip) {
+			skip(fmt::format("header 0x{:08x} is not supported", packet_header));
+			continue;
+		}
 		if (handler == nullptr) {
 			const auto offset = cursor.offset_dw;
 			LOGF("unknown PM4 packet: data=0x%016" PRIx64 ", num_dw=%" PRIu32
@@ -650,8 +709,19 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
-		const auto packet_dw =
-		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		uint32_t packet_dw = 0;
+		if (can_skip && !g_cp_op_required[opcode]) {
+			try {
+				const Common::RecoverableScope recoverable;
+				packet_dw =
+				    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+			} catch (const Common::RecoverableError& error) {
+				skip(error.what());
+				continue;
+			}
+		} else {
+			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		}
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
@@ -718,7 +788,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			m_renderer.GetOcclusionQueries().Publish();
+			{
+				const Common::FatalScope fatal;
+				m_renderer.GetOcclusionQueries().Publish();
+			}
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
 			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
@@ -906,7 +979,8 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
-	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
+	auto& executor = m_renderer.GetRenderExecutor();
+	(void)executor.Attempt("Upscaling", [&] { executor.ProcessPssr(CurrentBuffer(), request); });
 }
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
@@ -1072,6 +1146,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				     event_index, event_address);
 			}
 			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
+				const Common::FatalScope fatal;
 				queries.Dump(event_address);
 				break;
 			}

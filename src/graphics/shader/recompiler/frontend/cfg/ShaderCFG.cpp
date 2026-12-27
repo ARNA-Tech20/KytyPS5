@@ -116,6 +116,11 @@ bool InstructionWritesScalarCode(const Instruction& inst, uint32_t code) {
 	if (!ScalarOperandCode(inst.dst, dst_code)) {
 		return false;
 	}
+	if (inst.opcode == Opcode::S_MOVRELD_B32 || inst.opcode == Opcode::S_MOVRELD_B64 ||
+	    inst.opcode == Opcode::S_MOVRELSD_2_B32) {
+		// M0 picks the register.
+		return code >= dst_code && code < 106u;
+	}
 	const uint32_t count = std::max<uint32_t>(1u, inst.data_dwords);
 	return code >= dst_code && code < dst_code + count;
 }

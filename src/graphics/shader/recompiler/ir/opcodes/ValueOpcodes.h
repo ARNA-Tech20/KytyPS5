@@ -22,6 +22,29 @@ enum class AddressAccess { None, Read, Write };
 enum class ImageAccess { None, Read, Write, Atomic };
 enum class ImageResourceClass { None, Sampled, Storage };
 
+// What AddressAtomic, BufferAtomicOp and SharedAtomicOp do to the memory; the value is an argument.
+enum class AtomicOp : uint32_t {
+	Swap,
+	CmpSwap,
+	Add,
+	Sub,
+	CSub, // Subtracts down to zero.
+	SMin,
+	UMin,
+	SMax,
+	UMax,
+	And,
+	Or,
+	Xor,
+	Inc,
+	Dec,
+	FCmpSwap,
+	FMin,
+	FMax,
+	RSub,     // DS only.
+	MaskedOr, // DS only: clears the bits of the first operand and sets those of the second.
+};
+
 struct AddressOpcodeInfo {
 	AddressAccess access    = AddressAccess::None;
 	uint32_t      data_bits = 0;
