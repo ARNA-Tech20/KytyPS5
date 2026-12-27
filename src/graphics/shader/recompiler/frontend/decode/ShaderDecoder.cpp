@@ -129,6 +129,9 @@ std::string FormatMimg(const Instruction& inst) {
 	if (inst.image_r128) {
 		text += " r128=1";
 	}
+	if (inst.image_packed != PackedTexel::None) {
+		text += inst.image_packed == PackedTexel::Signed ? " pck_sgn=1" : " pck=1";
+	}
 	if (sampled_name != nullptr) {
 		text += fmt::format(" sample_flags={} addr_components={}",
 		                    ImageSampleFlagsToString(inst.image_sample_flags).c_str(),
@@ -404,8 +407,12 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 
 		if (IsDirectBranch(inst.opcode)) {
 			const auto target_index = inst.branch_target / sizeof(uint32_t);
+			// The end of the code is a target too: the program ends there.
+			if (target_index > code.size()) {
+				EXIT("shader branch at pc 0x%08x leaves the program", inst.pc);
+			}
 			if (branch_targets.empty()) {
-				branch_targets.resize(code.size());
+				branch_targets.resize(code.size() + 1);
 			}
 			branch_targets[target_index] = true;
 		}
@@ -539,6 +546,7 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::IMAGE_ATOMIC_CMPSWAP:
 		case Opcode::IMAGE_ATOMIC_SWAP:
 		case Opcode::IMAGE_ATOMIC_ADD:
+		case Opcode::IMAGE_ATOMIC_SUB:
 		case Opcode::IMAGE_ATOMIC_SMIN:
 		case Opcode::IMAGE_ATOMIC_UMIN:
 		case Opcode::IMAGE_ATOMIC_SMAX:
@@ -546,6 +554,9 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::IMAGE_ATOMIC_AND:
 		case Opcode::IMAGE_ATOMIC_OR:
 		case Opcode::IMAGE_ATOMIC_XOR:
+		case Opcode::IMAGE_ATOMIC_INC:
+		case Opcode::IMAGE_ATOMIC_DEC:
+		case Opcode::IMAGE_ATOMIC_FCMPSWAP:
 		case Opcode::IMAGE_ATOMIC_FMIN:
 		case Opcode::IMAGE_ATOMIC_FMAX:
 		case Opcode::IMAGE_LOAD:

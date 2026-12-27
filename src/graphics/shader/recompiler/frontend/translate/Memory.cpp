@@ -86,6 +86,7 @@ IR::MemoryInfo MemoryInfoFromDecoded(const Decoder::Instruction& decoded) {
 	                       decoded.opcode == Decoder::Opcode::IMAGE_STORE_MIP;
 	memory.image_r128    = decoded.image_r128;
 	memory.image_cube    = decoded.image_cube;
+	memory.image_packed  = decoded.image_packed;
 	memory.idxen         = decoded.idxen;
 	memory.offen         = decoded.offen;
 	// Vector loads use GLC/DLC to bypass L0/GL1; atomics use GLC only to return data.
@@ -647,10 +648,27 @@ void Translator::IMAGE_LOAD(const Decoder::Instruction& inst) {
 }
 
 void Translator::IMAGE_STORE(const Decoder::Instruction& inst) {
-	const auto memory   = MemoryInfoFromDecoded(inst);
+	auto       memory   = MemoryInfoFromDecoded(inst);
 	const auto resource = GetImageResource(memory);
 	const auto address  = MakeImageAddress(inst, MemorySourceAt(inst, 1));
-	const auto data     = ConstructU32x4(MemorySourceAt(inst, 0), memory.data_dwords);
+	IR::Value  data;
+	if (memory.image_packed != Decoder::PackedTexel::None) {
+		// The whole texel is written: the dwords DMASK leaves out are zero.
+		std::array<IR::Value, 4> dwords;
+		uint32_t                 next = 0;
+		for (uint32_t index = 0; index < dwords.size(); index++) {
+			dwords[index] =
+			    ((memory.dmask >> index) & 1u) != 0u
+			        ? IR::Value(ReadU32(OffsetOperand(MemorySourceAt(inst, 0), next++)))
+			        : IR::Value(0u);
+		}
+		data = ir.Emit(IR::ValueOpcode::CompositeConstructU32x4,
+		               {dwords[0], dwords[1], dwords[2], dwords[3]});
+		memory.dmask       = 0xfu;
+		memory.data_dwords = memory.component_count = 4u;
+	} else {
+		data = ConstructU32x4(MemorySourceAt(inst, 0), memory.data_dwords);
+	}
 	ir.Emit(IR::ValueOpcode::ImageWrite, {resource, address, data, ir.GetExec()},
 	        AddMemoryInfo(memory, inst.pc));
 }
@@ -1228,6 +1246,15 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::IMAGE_ATOMIC_ADD:
 			return IMAGE_ATOMIC(inst, IR::ValueOpcode::ImageAtomicIAdd32,
 			                    IR::ValueOpcode::ImageAtomicIAdd64);
+		case Decoder::Opcode::IMAGE_ATOMIC_SUB:
+			return IMAGE_ATOMIC(inst, IR::ValueOpcode::ImageAtomicISub32);
+		case Decoder::Opcode::IMAGE_ATOMIC_INC:
+			return IMAGE_ATOMIC(inst, IR::ValueOpcode::ImageAtomicInc32);
+		case Decoder::Opcode::IMAGE_ATOMIC_DEC:
+			return IMAGE_ATOMIC(inst, IR::ValueOpcode::ImageAtomicDec32);
+		// Compares bits, as BUFFER_ATOMIC_FCMPSWAP does.
+		case Decoder::Opcode::IMAGE_ATOMIC_FCMPSWAP:
+			return IMAGE_ATOMIC(inst, IR::ValueOpcode::ImageAtomicCompareSwap32);
 		case Decoder::Opcode::IMAGE_ATOMIC_SMIN:
 			return IMAGE_ATOMIC(inst, IR::ValueOpcode::ImageAtomicSMin32);
 		case Decoder::Opcode::IMAGE_ATOMIC_UMIN:

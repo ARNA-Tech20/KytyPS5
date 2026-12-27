@@ -589,6 +589,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode) {
 		case IR::ValueOpcode::SharedAtomicIAdd64:
 		case IR::ValueOpcode::BufferAtomicIAdd64:
 		case IR::ValueOpcode::SharedAtomicIAdd32: return spv::OpAtomicIAdd;
+		case IR::ValueOpcode::ImageAtomicISub32:
 		case IR::ValueOpcode::BufferAtomicISub32:
 		case IR::ValueOpcode::BufferAtomicISub64:
 		case IR::ValueOpcode::SharedAtomicISub64:

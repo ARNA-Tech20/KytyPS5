@@ -864,6 +864,7 @@ enum class Opcode {
 	IMAGE_ATOMIC_SWAP,
 	IMAGE_ATOMIC_CMPSWAP,
 	IMAGE_ATOMIC_ADD,
+	IMAGE_ATOMIC_SUB,
 	IMAGE_ATOMIC_SMIN,
 	IMAGE_ATOMIC_UMIN,
 	IMAGE_ATOMIC_SMAX,
@@ -871,6 +872,9 @@ enum class Opcode {
 	IMAGE_ATOMIC_AND,
 	IMAGE_ATOMIC_OR,
 	IMAGE_ATOMIC_XOR,
+	IMAGE_ATOMIC_INC,
+	IMAGE_ATOMIC_DEC,
+	IMAGE_ATOMIC_FCMPSWAP,
 	IMAGE_ATOMIC_FMIN,
 	IMAGE_ATOMIC_FMAX,
 	IMAGE_SAMPLE,
@@ -949,6 +953,10 @@ enum ImageSampleFlag : uint32_t {
 	// The gradients pack two 16-bit components per VGPR. A16 alone leaves them at 32 bits.
 	ImageSampleFlagG16              = 1u << 12u,
 };
+
+// The _pck image opcodes move the texel's own bits, whatever its format says: DMASK bit n selects
+// dword n. A texel of less than 32 bits is zero-extended, or sign-extended by _pck_sgn.
+enum class PackedTexel : uint8_t { None, Unsigned, Signed };
 
 enum class ImageDimension : uint32_t {
 	Unknown,
@@ -1029,6 +1037,7 @@ struct Instruction {
 	bool           idxen                                        = false;
 	bool           offen                                        = false;
 	bool           image_r128                                   = false;
+	PackedTexel    image_packed                                 = PackedTexel::None;
 	bool           image_cube                                   = false; // DIM is CUBE.
 	uint32_t       branch_target                                = 0;
 	struct {

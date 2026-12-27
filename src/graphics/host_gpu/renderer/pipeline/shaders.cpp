@@ -431,7 +431,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		// ArnaSX: say what the driver answered. A lost device shows up here as often as at a
 		// submit, and "not implemented" told nothing about it.
 		if (result == vk::Result::eErrorDeviceLost) {
+			const Common::FatalScope fatal; // Nothing can be drawn after this.
 			graphics.ReportDeviceLost();
+			EXIT("vkCreatePipelines failed: %s\n", vk::to_string(result).c_str());
 		}
 		EXIT("vkCreateGraphicsPipelines failed: %s\n", vk::to_string(result).c_str());
 	}
@@ -474,7 +476,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
 	if (result != vk::Result::eSuccess) {
 		if (result == vk::Result::eErrorDeviceLost) {
+			const Common::FatalScope fatal; // Nothing can be drawn after this.
 			graphics.ReportDeviceLost();
+			EXIT("vkCreatePipelines failed: %s\n", vk::to_string(result).c_str());
 		}
 		EXIT("vkCreateComputePipelines failed: %s (compute shader 0x%016" PRIx64 ")\n",
 		     vk::to_string(result).c_str(), static_cast<uint64_t>(module.info.shader_hash));

@@ -31,6 +31,9 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
 void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                                               std::span<const std::byte> icon_png);
 
+// The same notification with a line of its own under the title, and no sound.
+void                     NotifyMessage(std::string_view title, std::string_view text);
+
 class SystemOverlay final {
 public:
 	explicit SystemOverlay(GraphicContext& graphics);

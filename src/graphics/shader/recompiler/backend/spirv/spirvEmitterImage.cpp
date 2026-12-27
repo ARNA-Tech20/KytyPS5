@@ -634,6 +634,10 @@ uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t d
 				}
 			}
 		}
+		if (const auto bits = ctx.state.program.info.images[mem.resource].packed_bits; bits != 0u) {
+			raw = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), raw,
+			             ConstantU32(ctx.state, (1u << bits) - 1u));
+		}
 		if (converted) {
 			if (!selected) continue;
 			if (!packed) {
@@ -704,7 +708,8 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		return first.dimension == second.dimension && first.cube == second.cube &&
 		       IR::DescriptorBindingForImage(first) == IR::DescriptorBindingForImage(second) &&
 		       (inst.GetOpcode() != IR::ValueOpcode::ImageWrite ||
-		        first.shader_swizzle == second.shader_swizzle) &&
+		        (first.shader_swizzle == second.shader_swizzle &&
+		         first.packed_bits == second.packed_bits)) &&
 		       first.mip_count == 1u && second.mip_count == 1u;
 	};
 	// Descriptor order is unrelated to image type. Share each typed access and
@@ -1152,6 +1157,16 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					                                   state, old, ctx.Arg(inst, 2),
 					                                   op == IR::ValueOpcode::ImageAtomicFMax32);
 				                               });
+			           }
+			           if (op == IR::ValueOpcode::ImageAtomicInc32 ||
+			               op == IR::ValueOpcode::ImageAtomicDec32) {
+				           return AtomicUpdate(
+				               state, pointer, IR::ResourceKind::Image, [&](uint32_t old) {
+					               const auto limit = ctx.Arg(inst, 2);
+					               return op == IR::ValueOpcode::ImageAtomicInc32
+					                          ? AtomicIncrement(state, old, limit)
+					                          : AtomicDecrement(state, old, limit);
+				               });
 			           }
 			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
 			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);

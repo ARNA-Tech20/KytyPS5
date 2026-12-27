@@ -677,22 +677,6 @@ uint32_t EmitAtomicUpdate(ValueEmitContext& ctx, const IR::Inst& inst,
 	});
 }
 
-uint32_t AtomicIncrement(EmitterState& state, uint32_t old, uint32_t limit) {
-	// old >= limit ? 0 : old + 1 (unsigned).
-	const auto wrap = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), old, limit);
-	const auto next = Binary(state, spv::OpIAdd, TypeU32(state), old, ConstantU32(state, 1));
-	return Select(state, TypeU32(state), wrap, ConstantU32(state, 0), next);
-}
-
-uint32_t AtomicDecrement(EmitterState& state, uint32_t old, uint32_t limit) {
-	// old == 0 || old > limit ? limit : old - 1 (unsigned).
-	const auto zero  = Binary(state, spv::OpIEqual, TypeBool(state), old, ConstantU32(state, 0));
-	const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), old, limit);
-	const auto wrap  = Binary(state, spv::OpLogicalOr, TypeBool(state), zero, above);
-	const auto next  = Binary(state, spv::OpISub, TypeU32(state), old, ConstantU32(state, 1));
-	return Select(state, TypeU32(state), wrap, limit, next);
-}
-
 struct PreparedFormattedMemory {
 	Format::BufferFormatInfo info;
 	MemoryResourceAccess     resource;
@@ -1352,6 +1336,22 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 }
 
 } // namespace
+
+uint32_t AtomicIncrement(EmitterState& state, uint32_t old, uint32_t limit) {
+	// old >= limit ? 0 : old + 1 (unsigned).
+	const auto wrap = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), old, limit);
+	const auto next = Binary(state, spv::OpIAdd, TypeU32(state), old, ConstantU32(state, 1));
+	return Select(state, TypeU32(state), wrap, ConstantU32(state, 0), next);
+}
+
+uint32_t AtomicDecrement(EmitterState& state, uint32_t old, uint32_t limit) {
+	// old == 0 || old > limit ? limit : old - 1 (unsigned).
+	const auto zero  = Binary(state, spv::OpIEqual, TypeBool(state), old, ConstantU32(state, 0));
+	const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), old, limit);
+	const auto wrap  = Binary(state, spv::OpLogicalOr, TypeBool(state), zero, above);
+	const auto next  = Binary(state, spv::OpISub, TypeU32(state), old, ConstantU32(state, 1));
+	return Select(state, TypeU32(state), wrap, limit, next);
+}
 
 uint32_t GetBdaPointer(EmitterState& state, uint32_t address) {
 	const auto result = state.builder.AllocateId();

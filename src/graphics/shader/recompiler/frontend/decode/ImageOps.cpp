@@ -279,6 +279,7 @@ constexpr MimgAtomicInfo MIMG_ATOMIC_OPCODE_LIST[] = {
     {0x0fu, Opcode::IMAGE_ATOMIC_SWAP, true},
     {0x10u, Opcode::IMAGE_ATOMIC_CMPSWAP},
     {0x11u, Opcode::IMAGE_ATOMIC_ADD, true},
+    {0x12u, Opcode::IMAGE_ATOMIC_SUB},
     {0x14u, Opcode::IMAGE_ATOMIC_SMIN},
     {0x15u, Opcode::IMAGE_ATOMIC_UMIN, true},
     {0x16u, Opcode::IMAGE_ATOMIC_SMAX},
@@ -286,6 +287,9 @@ constexpr MimgAtomicInfo MIMG_ATOMIC_OPCODE_LIST[] = {
     {0x18u, Opcode::IMAGE_ATOMIC_AND, true},
     {0x19u, Opcode::IMAGE_ATOMIC_OR, true},
     {0x1au, Opcode::IMAGE_ATOMIC_XOR, true},
+    {0x1bu, Opcode::IMAGE_ATOMIC_INC},
+    {0x1cu, Opcode::IMAGE_ATOMIC_DEC},
+    {0x1du, Opcode::IMAGE_ATOMIC_FCMPSWAP},
     {0x1eu, Opcode::IMAGE_ATOMIC_FMIN},
     {0x1fu, Opcode::IMAGE_ATOMIC_FMAX},
 };
@@ -307,10 +311,16 @@ Opcode DecodeMimgOpcode(uint32_t opcode, const MimgSampleInfo* sample, const Mim
 	}
 
 	switch (opcode) {
-		case 0x00u: return Opcode::IMAGE_LOAD;
-		case 0x01u: return Opcode::IMAGE_LOAD_MIP;
-		case 0x08u: return Opcode::IMAGE_STORE;
-		case 0x09u: return Opcode::IMAGE_STORE_MIP;
+		case 0x00u:
+		case 0x02u:
+		case 0x03u: return Opcode::IMAGE_LOAD;
+		case 0x01u:
+		case 0x04u:
+		case 0x05u: return Opcode::IMAGE_LOAD_MIP;
+		case 0x08u:
+		case 0x0au: return Opcode::IMAGE_STORE;
+		case 0x09u:
+		case 0x0bu: return Opcode::IMAGE_STORE_MIP;
 		case 0x0eu: return Opcode::IMAGE_GET_RESINFO;
 		case 0x60u: return Opcode::IMAGE_GET_LOD;
 		case 0xe5u: return Opcode::IMAGE_BVH8_INTERSECT_RAY;
@@ -335,11 +345,29 @@ uint32_t DecodeMimgAddressComponents(uint32_t opcode, ImageDimension dimension,
 		case 0xe7u: return 12u;
 		case 0x0eu: return 1u;
 		case 0x01u:
-		case 0x09u: return ImageCoordComponents(dimension) + 1u;
+		case 0x04u:
+		case 0x05u:
+		case 0x09u:
+		case 0x0bu: return ImageCoordComponents(dimension) + 1u;
 		case 0x00u:
+		case 0x02u:
+		case 0x03u:
 		case 0x08u:
+		case 0x0au:
 		case 0x60u: return ImageCoordComponents(dimension);
 		default: return 0;
+	}
+}
+
+PackedTexel DecodePackedTexel(uint32_t opcode) {
+	switch (opcode) {
+		case 0x02u:
+		case 0x04u:
+		case 0x0au:
+		case 0x0bu: return PackedTexel::Unsigned;
+		case 0x03u:
+		case 0x05u: return PackedTexel::Signed;
+		default: return PackedTexel::None;
 	}
 }
 
@@ -433,6 +461,7 @@ void DecodeMimg(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 	}
 	inst.image_dimension  = dimension;
 	inst.image_r128       = r128;
+	inst.image_packed     = DecodePackedTexel(opcode);
 	inst.image_cube       = ((word0 >> 3u) & 0x7u) == 3u;
 	inst.image_nsa_dwords = nsa_dwords;
 	for (uint32_t i = 0; i < nsa_dwords * 4u; i++) {
@@ -449,7 +478,8 @@ void DecodeMimg(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 		               "MIMG image gather requires exactly one dmask bit");
 	}
 	if (atomic != nullptr) {
-		const bool compare_swap = inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP;
+		const bool compare_swap = inst.opcode == Opcode::IMAGE_ATOMIC_CMPSWAP ||
+		                          inst.opcode == Opcode::IMAGE_ATOMIC_FCMPSWAP;
 		const auto mask32       = compare_swap ? 0x3u : 0x1u;
 		const auto mask64       = compare_swap ? 0xfu : 0x3u;
 		if (inst.dmask != mask32 && inst.dmask != mask64) {

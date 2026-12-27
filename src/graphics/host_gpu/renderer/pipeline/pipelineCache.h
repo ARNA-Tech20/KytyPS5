@@ -206,12 +206,14 @@ public:
 		bool                    uses_image_heap       = false;
 	};
 
-	// Reads the shaders and registers bound in `command` into the state's shader stages.
-	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// Reads the shaders and registers bound in `command` into the state's shader stages. False
+	// skips the draw: a stage has a shader this build cannot translate, or the host cannot run.
+	bool GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
+	// A pipeline without a handle skips the draw or dispatch; it could not be created.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
@@ -225,14 +227,25 @@ private:
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
-		bool                                         skip_dispatch = false;
+		// No variant of the source can run; its draws and dispatches are skipped.
+		bool                                         skip = false;
+		// Variants that failed to compile, so they are not tried again at every use.
+		struct FailedModule {
+			ShaderRecompiler::IR::ResourceSpecialization specialization;
+			std::vector<uint32_t>                        function_code;
+		};
+		std::vector<FailedModule> failed_modules;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		// Whether the variant FindModule just looked for is one of failed_modules.
+		[[nodiscard]] bool HasFailed() const;
 	};
+	// How far a program lookup came, for what to remember when it fails.
+	enum class LookupPhase { Source, Resources, Module };
 
 	struct ProgramKey {
 		ShaderType            stage           = ShaderType::Unknown;
@@ -266,13 +279,22 @@ private:
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+	Pipeline m_missing_pipeline; // Stands for one that failed before it had a key.
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
 
+	// Null when the shader cannot be translated.
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
 	                               ShaderRecompiler::IR::PushData::Window& push_data);
+	template <typename InputInfo>
+	const ShaderModule* LookUpProgram(const ShaderParams& params, InputInfo& input_info,
+	                                  ShaderRecompiler::IR::PushData::Window& push_data,
+	                                  LookupPhase&                            phase);
+	bool LookUpGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	Pipeline& LookUpGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                                 const DrawTargets& targets);
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,

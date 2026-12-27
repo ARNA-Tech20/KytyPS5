@@ -31,6 +31,10 @@ namespace {
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
 bool SpecializationFail(std::string_view message) {
+	// The caller that skips the draw reports why, once.
+	if (Common::RecoverableScope::IsActive()) {
+		EXIT("shader resource specialization failed: %s", std::string(message).c_str());
+	}
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -114,6 +118,44 @@ bool ValidImageDescriptor(const DescriptorValue& descriptor, bool r128 = false) 
 		       (r128 || max_mip == last_level);
 	}
 	return base_level <= last_level;
+}
+
+// Gives a T# the integer format of its texel size, so that ordinary loads and stores move the
+// texel's bits. DST_SEL does not apply to them, and the dwords past the texel read zero.
+bool PackImageDescriptor(DescriptorValue& descriptor, const ImageResource& image) {
+	using F = Prospero::BufferFormat;
+	if (image.packed == Decoder::PackedTexel::None || NullImageDescriptor(descriptor)) {
+		return true;
+	}
+	const bool sign   = image.packed == Decoder::PackedTexel::Signed;
+	const auto format = static_cast<F>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+	auto       packed = F::kInvalid;
+	uint32_t   dwords = 1;
+	if (Prospero::BlockCompressedBytesPerBlock(format) == 0u) {
+		switch (Prospero::NumBytesPerElement(format)) {
+			case 1: packed = sign ? F::k8SInt : F::k8UInt; break;
+			case 2: packed = sign ? F::k16SInt : F::k16UInt; break;
+			case 4: packed = F::k32UInt; break;
+			case 8: packed = F::k32_32UInt; dwords = 2; break;
+			case 16: packed = F::k32_32_32_32UInt; dwords = 4; break;
+			default: break;
+		}
+	}
+	if (packed == F::kInvalid) {
+		return SpecializationFail(fmt::format("packed image access to a texel of format {}",
+		                                      static_cast<uint32_t>(format)));
+	}
+	auto swizzle = ShaderImageIdentitySwizzle;
+	if (image.written) {
+		// The identity of the format, which leaves nothing for the shader to rearrange.
+		swizzle = dwords == 1u ? DstSel(4, 0, 0, 1) : dwords == 2u ? DstSel(4, 5, 0, 1) : swizzle;
+	} else if (dwords < 4u) {
+		swizzle = dwords == 1u ? DstSel(4, 0, 0, 0) : DstSel(4, 5, 0, 0);
+	}
+	descriptor.dwords[1] =
+	    (descriptor.dwords[1] & ~(0x1ffu << 20u)) | (static_cast<uint32_t>(packed) << 20u);
+	descriptor.dwords[3] = (descriptor.dwords[3] & ~0xfffu) | swizzle;
+	return true;
 }
 
 uint32_t DescriptorImageSwizzle(const DescriptorValue& descriptor) {
@@ -741,6 +783,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (image_heap && runtime.image_heap != nullptr &&
 				    image.resource_class == ImageResourceClass::Sampled &&
 				    image.mip_mode != ImageMipMode::Dynamic &&
+				    image.packed == Decoder::PackedTexel::None &&
 				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image},
 				                                view)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
@@ -1040,6 +1083,11 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		                 swizzle != FormatFillSwizzle(format)))) {
 			image.shader_swizzle = swizzle;
 		}
+		// Packed stores drop the bits a narrow texel has no room for; integer stores clamp.
+		if (storage && base.packed != Decoder::PackedTexel::None) {
+			const auto bits   = Prospero::NumBytesPerElement(format) * 8u;
+			image.packed_bits = bits < 32u ? bits : 0u;
+		}
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    depth_bits ? Prospero::BufferFormat::k16UNorm : Prospero::RemapTextureFormat(format));
 		if (!storage && format == Prospero::BufferFormat::k11_11_10UNorm) {
@@ -1171,6 +1219,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				image.mip_count         = image_class.mip_count;
 				image.conversion_format = image_class.conversion_format;
 				image.shader_swizzle    = image_class.shader_swizzle;
+				image.packed_bits       = image_class.packed_bits;
 				image.cube              = image_class.cube;
 			}
 			const bool same_coordinates = image.dimension == image_class.dimension &&
@@ -1801,7 +1850,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				             DescriptorImageSwizzle(value) == 0u) ||
 				            (bounded_table && DescriptorDimension(value, image.dimension) != image.dimension))
 					        value.dwords.fill(0u);
-				        return true;
+				        return PackImageDescriptor(value, image);
 			        })) {
 				return resource_failed("image", i, image.source, snapshot.images.size());
 			}
@@ -1813,6 +1862,9 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if (!WalkedImageActive(program, i) ||
 			    !ValidImageDescriptor(snapshot.images[i], image.r128)) {
 				snapshot.images[i].dwords.fill(0);
+			}
+			if (!PackImageDescriptor(snapshot.images[i], image)) {
+				return false;
 			}
 		}
 	}
@@ -1947,6 +1999,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.cube                       = source.cube;
 		image.skip_degamma               = source.skip_degamma;
 		image.heap                       = source.heap;
+		image.packed_bits                = source.packed_bits;
 		image.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < images.size(); index++) {

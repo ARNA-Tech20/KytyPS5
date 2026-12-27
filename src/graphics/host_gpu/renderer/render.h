@@ -180,6 +180,9 @@ private:
 	void               ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawEmitInfo& emit,
 	                                       const DrawIndexBufferSource& index_source);
+	// Adds the draw just recorded to the frame capture.
+	void RecordDraw(CommandBuffer& buffer, const DrawCallInfo& draw, const DrawRenderState& state,
+	                bool mesh);
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,
 	                                               vk::ImageAspectFlags& feedback_aspects,

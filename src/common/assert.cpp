@@ -41,6 +41,9 @@ static std::string HostMemoryLine() {
 
 [[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
                                    int line) {
+	if (RecoverableScope::IsActive()) {
+		throw RecoverableError(fmt::format("{} in {}:{}", text, file, line));
+	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n{}",
 	                                      KYTY_BUILD_LABEL, title, text, file, line,
 	                                      HostMemoryLine()));

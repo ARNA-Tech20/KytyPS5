@@ -401,9 +401,69 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	return module;
 }
 
+bool PipelineCache::Program::HasFailed() const {
+	const auto code = FunctionCode();
+	return std::ranges::any_of(failed_modules, [&](const FailedModule& failed) {
+		return failed.specialization == specialization &&
+		       std::ranges::equal(failed.function_code, code);
+	});
+}
+
+// ArnaSX: one shader or pipeline state this build does not support used to close the whole game.
+// Now only what uses it is missing from the picture. Every reason is reported once.
+static void ReportSkipped(std::string_view what, std::string_view reason) {
+	static std::mutex                   seen_mutex;
+	static std::unordered_set<uint64_t> seen;
+	const auto                          line = fmt::format("{} skipped: {}", what, reason);
+	FrameCapture::Note("{}", line);
+	std::scoped_lock                    lock(seen_mutex);
+	constexpr size_t                    MaxReports = 256;
+	if (seen.size() > MaxReports || !seen.insert(XXH3_64bits(line.data(), line.size())).second) {
+		return;
+	}
+	if (seen.size() > MaxReports) {
+		Log::WriteToConsoleAndLog("Skipped shaders: too many kinds, the rest are not listed.\n");
+		return;
+	}
+	if (seen.size() == 1) {
+		Log::WriteToConsoleAndLog(
+		    "Something the game draws needs a GPU feature that is not implemented. It is left out, "
+		    "so parts of the picture can be missing or wrong.\n");
+	}
+	Log::WriteToConsoleAndLog(line + "\n");
+}
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
+	auto phase = LookupPhase::Source;
+	try {
+		const Common::RecoverableScope recoverable;
+		return LookUpProgram(params, input_info, push_data, phase);
+	} catch (const Common::RecoverableError& error) {
+		ReportSkipped(fmt::format("{} shader 0x{:016x}",
+		                          ShaderRecompiler::StageName(m_lookup_key.stage), params.hash),
+		              error.what());
+	}
+	input_info.stage = {};
+	auto& program    = m_program_cache[m_lookup_key];
+	switch (phase) {
+		case LookupPhase::Source: program.skip = true; break;
+		// The guest's descriptors, which the next use reads again.
+		case LookupPhase::Resources: break;
+		case LookupPhase::Module: {
+			const auto code = program.FunctionCode();
+			program.failed_modules.push_back({program.specialization, {code.begin(), code.end()}});
+			break;
+		}
+	}
+	return nullptr;
+}
+
+template <typename InputInfo>
+const ShaderModule* PipelineCache::LookUpProgram(const ShaderParams& params, InputInfo& input_info,
+                                                 ShaderRecompiler::IR::PushData::Window& push_data,
+                                                 LookupPhase&                            phase) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
@@ -446,8 +506,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
-		if (cached.skip_dispatch) return nullptr;
+		if (cached.skip) return nullptr;
 		ShaderModule* module = nullptr;
+		phase                = LookupPhase::Resources;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
@@ -455,6 +516,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			module = cached.FindModule<false>(runtime, push_data);
 		}
 		if (module != nullptr) return bind(*module);
+		if (!source_changed) {
+			phase = LookupPhase::Module;
+			if (cached.HasFailed()) return nullptr;
+		}
 	}
 
 	options.shader_hash     = params.hash;
@@ -471,7 +536,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			m_program_cache.emplace(m_lookup_key, Program {.skip = true});
 			return nullptr;
 		}
 	}
@@ -497,6 +562,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
+		phase         = LookupPhase::Resources;
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
 	} else if (source_changed) {
@@ -505,6 +571,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 	}
+	phase = LookupPhase::Module;
+	if (entry->second.HasFailed()) return nullptr;
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
 	                          push_data));
 }
@@ -692,7 +760,17 @@ void PipelineCache::WriteDriverCache() const {
 	                 Common::PathToString(m_driver_cache_path));
 }
 
-void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
+bool PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
+	try {
+		const Common::RecoverableScope recoverable;
+		return LookUpGraphicsPrograms(command, state);
+	} catch (const Common::RecoverableError& error) {
+		ReportSkipped("Draw", error.what());
+	}
+	return false;
+}
+
+bool PipelineCache::LookUpGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
 	const auto& context           = command.GetRegisters();
 	const auto& user_config       = command.GetUserConfig();
 	const auto& sh                = context.GetShaderRegisters();
@@ -730,18 +808,21 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				Log::WriteToConsoleAndLog(
 				    "Warning: dropping tessellation draws with a geometry shader.\n");
 			}
-			return;
+			return false;
 		}
 		vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
 		// Reflection decodes both programs; the key also covers the VGT fields in tess.
 		const uint64_t layout_key[] = {vertex_params[0].hash, vertex_params[1].hash,
 		                               uint64_t {sh.m_vgtLsHsConfig & 0xfff00u} << 32u |
 		                                   sh.m_vgtTfParam};
-		const auto [layout, inserted] = m_tess_layouts.try_emplace(
-		    XXH3_64bits(layout_key, sizeof(layout_key)), vertex_info[0].tess);
-		if (inserted) {
+		const auto layout_hash = XXH3_64bits(layout_key, sizeof(layout_key));
+		auto       layout      = m_tess_layouts.find(layout_hash);
+		if (layout == m_tess_layouts.end()) {
+			// Stored only once complete; the analysis gives up on programs it does not know.
+			auto analyzed = vertex_info[0].tess;
 			ShaderRecompiler::AnalyzeTessellationPrograms(vertex_params[0].code,
-			                                              vertex_params[1].code, layout->second);
+			                                              vertex_params[1].code, analyzed);
+			layout = m_tess_layouts.emplace(layout_hash, analyzed).first;
 			StoreLayout(layout->first, layout->second);
 		}
 		for (auto& stage: vertex_info) {
@@ -775,7 +856,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				Log::WriteToConsoleAndLog(
 				    "Basic GPU features: draws that use a geometry shader are skipped.\n");
 			}
-			return;
+			return false;
 		}
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
@@ -820,7 +901,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				    "Warning: dropping mesh draws the host does not support (shader 0x{:016x}).\n",
 				    vertex_params[0].hash));
 			}
-			return;
+			return false;
 		}
 		// A task shader launches each record's groups and passes its draw parameters in a
 		// payload beside the LDS, the allocation pair and the Layer array; without room for
@@ -946,8 +1027,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
-		for (const auto& output: pixel_module.info.info.outputs) {
+		const auto* pixel_module = GetProgram(pixel_params, pixel_info, push_data);
+		if (pixel_module == nullptr) {
+			return false;
+		}
+		for (const auto& output: pixel_module->info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
 				state.mrt_mask |= 1u << output.location;
@@ -956,27 +1040,55 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		if (GetProgram(vertex_params[i], vertex_info[i], push_data) == nullptr) {
+			return false;
+		}
 	}
+	return true;
 }
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info) {
-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
-	const auto        params      = PrepareProgram(regs, input_info);
-	input_info.lds_storage = input_info.lds_size_dwords * 4u >
-	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	ShaderRecompiler::IR::PushData::Window push_data;
-	const auto* module = GetProgram(params, input_info, push_data);
-	// HW_ID2 reads are translated with the graphics compute queue's values.
-	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
-	                     module->info.info.reads_queue_id);
-	return module;
+	try {
+		const Common::RecoverableScope recoverable;
+		input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+		const auto params             = PrepareProgram(regs, input_info);
+		input_info.lds_storage =
+		    input_info.lds_size_dwords * 4u >
+		    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+		ShaderRecompiler::IR::PushData::Window push_data;
+		const auto* module = GetProgram(params, input_info, push_data);
+		// HW_ID2 reads are translated with the graphics compute queue's values.
+		EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
+		                     module->info.info.reads_queue_id);
+		return module;
+	} catch (const Common::RecoverableError& error) {
+		ReportSkipped(fmt::format("Dispatch of the program at 0x{:x}", regs.cs_regs.data_addr),
+		              error.what());
+	}
+	return nullptr;
 }
 
 PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets) {
+	try {
+		const Common::RecoverableScope recoverable;
+		return LookUpGraphicsPipeline(command, state, targets);
+	} catch (const Common::RecoverableError& error) {
+		// One that failed while being created keeps its entry, without a handle.
+		const auto* pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+		ReportSkipped(fmt::format("Draw with vertex shader 0x{:016x}, pixel shader 0x{:016x}",
+		                          state.vertex_info[0].stage.module->info.shader_hash,
+		                          pixel != nullptr ? pixel->info.shader_hash : 0),
+		              error.what());
+	}
+	return m_missing_pipeline;
+}
+
+PipelineCache::Pipeline& PipelineCache::LookUpGraphicsPipeline(const CommandBuffer&   command,
+                                                               const DrawRenderState& state,
+                                                               const DrawTargets&     targets) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -1188,7 +1300,15 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		try {
+			const Common::RecoverableScope recoverable;
+			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		} catch (const Common::RecoverableError& error) {
+			pipeline.pipeline = nullptr;
+			ReportSkipped(fmt::format("Dispatch of shader 0x{:016x}", module.info.shader_hash),
+			              error.what());
+			return pipeline;
+		}
 	}
 	CheckpointDriverCache();
 

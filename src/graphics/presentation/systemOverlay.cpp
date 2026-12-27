@@ -243,6 +243,7 @@ struct TrophyNotification {
 	std::string            name;
 	int32_t                grade;
 	std::vector<std::byte> icon_png;
+	std::string            message; // Replaces the trophy subtitle.
 };
 std::mutex                     g_trophy_notification_mutex;
 std::deque<TrophyNotification> g_trophy_notifications;
@@ -849,7 +850,13 @@ void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {
 	std::scoped_lock lock(g_trophy_notification_mutex);
 	g_trophy_notifications.push_back(
-	    {std::string(name), grade, std::vector<std::byte>(icon_png.begin(), icon_png.end())});
+	    {std::string(name), grade, std::vector<std::byte>(icon_png.begin(), icon_png.end()), {}});
+	g_trophy_notification_active.store(true, std::memory_order_release);
+}
+
+void NotifyMessage(std::string_view title, std::string_view text) {
+	std::scoped_lock lock(g_trophy_notification_mutex);
+	g_trophy_notifications.push_back({std::string(title), 0, {}, std::string(text)});
 	g_trophy_notification_active.store(true, std::memory_order_release);
 }
 
@@ -1731,10 +1738,13 @@ struct SystemOverlay::Impl {
 				trophy_notification = std::move(g_trophy_notifications.front());
 				g_trophy_notifications.pop_front();
 			}
-			trophy_notification_subtitle = PrepareTrophySubtitle(Config::GetConsoleLanguage());
+			trophy_notification_subtitle =
+			    trophy_notification->message.empty()
+			        ? PrepareTrophySubtitle(Config::GetConsoleLanguage())
+			        : trophy_notification->message;
 			trophy_notification_born     = now;
 			trophy_notification_image    = LoadTrophyIcon(trophy_notification->icon_png);
-			PlayTrophySound();
+			if (trophy_notification->message.empty()) PlayTrophySound();
 		}
 		const float age = std::chrono::duration<float>(now - trophy_notification_born).count();
 		const float screen_scale =

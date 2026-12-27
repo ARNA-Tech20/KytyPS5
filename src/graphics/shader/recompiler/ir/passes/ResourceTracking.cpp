@@ -4341,7 +4341,7 @@ private:
 			if (image.source == source && image.resource_class == resource_class &&
 			    image.dimension == memory.image_dimension && image.mip_mode == mip &&
 			    image.depth_compare == depth && image.r128 == memory.image_r128 &&
-			    image.atomic64 == atomic64) {
+			    image.atomic64 == atomic64 && image.packed == memory.image_packed) {
 				image.cube |= memory.image_cube;
 				image.unread_or_only &= unread_or;
 				Merge(image, op, pc);
@@ -4361,6 +4361,7 @@ private:
 		image.r128           = memory.image_r128;
 		image.cube           = memory.image_cube;
 		image.atomic64       = atomic64;
+		image.packed         = memory.image_packed;
 		image.unread_or_only = unread_or;
 		Merge(image, op, pc);
 		m_info.images.push_back(image);

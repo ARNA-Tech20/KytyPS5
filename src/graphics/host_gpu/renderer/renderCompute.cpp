@@ -350,8 +350,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
+	auto& capture = m_context.GetFrameCapture();
+	if (FrameCapture::IsActive()) {
+		capture.BeginOperation();
+		if (FrameCapture::IsRecording()) capture.TakePictures();
+	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) {
+		FrameCapture::Note("dispatch skipped, program at 0x{:x}", cs_regs.cs_regs.data_addr);
+		return;
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -364,6 +372,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
+		FrameCapture::Note("dispatch of CS 0x{:016x} done as a clear or fill", program.shader_hash);
 		ResetBindings();
 		return;
 	}
@@ -376,6 +385,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (!pipeline.pipeline) return;
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -492,6 +502,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (FrameCapture::IsRecording()) {
+		auto line = fmt::format("dispatch {}x{}x{} groups of {}x{}x{}{}", thread_group_x,
+		                        thread_group_y, thread_group_z, input_info.threads_num[0],
+		                        input_info.threads_num[1], input_info.threads_num[2],
+		                        async_compute ? ", async" : "");
+		capture.AddBindings(line, "CS", bindings);
+		capture.EndOperation(std::move(line));
+	}
 	ResetBindings();
 }
 
@@ -514,10 +532,19 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
+	auto& capture = m_context.GetFrameCapture();
+	if (FrameCapture::IsActive()) {
+		capture.BeginOperation();
+		if (FrameCapture::IsRecording()) capture.TakePictures();
+	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) {
+		FrameCapture::Note("dispatch skipped, program at 0x{:x}", cs_regs.cs_regs.data_addr);
+		return;
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (!pipeline.pipeline) return;
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -548,6 +575,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (FrameCapture::IsRecording()) {
+		auto line = fmt::format("dispatch indirect 0x{:x} groups of {}x{}x{}{}", args_addr,
+		                        input_info.threads_num[0], input_info.threads_num[1],
+		                        input_info.threads_num[2], async_compute ? ", async" : "");
+		capture.AddBindings(line, "CS", bindings);
+		capture.EndOperation(std::move(line));
+	}
 	ResetBindings();
 }
 

@@ -205,7 +205,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			});
 		}
 	}
-	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	Common::ParallelFor(jobs.size(), [&](size_t i) {
+		try {
+			const Common::RecoverableScope recoverable;
+			jobs[i]();
+		} catch (const Common::RecoverableError& error) {
+			// The first use tries again, and reports what it leaves out.
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: a stored pipeline could not be created: {}\n", error.what()));
+		}
+	});
+	std::erase_if(m_compute_pipelines,
+	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });

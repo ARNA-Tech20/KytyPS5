@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/frameCapture.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/alignment.h"
@@ -217,6 +218,9 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("created {}", FrameCapture::Describe(m_slot_images[id]));
+	}
 	return id;
 }
 
@@ -266,6 +270,10 @@ void TextureCache::DeleteImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (!image.registered) {
 		return;
+	}
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("deleted {}", FrameCapture::Describe(image));
+		FrameCapture::Forget(image.serial);
 	}
 	if (image.depth_id) {
 		std::erase(m_slot_images[image.depth_id].stencil_ids, id);
@@ -554,6 +562,10 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	if (source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("copy {} to {}", FrameCapture::Describe(source),
+		                   FrameCapture::Describe(destination));
+	}
 	destination.RefreshComplete();
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
@@ -598,6 +610,10 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	TrackImage(destination_id);
 	if (source.IsBufferModified() || source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
+	}
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("copy {} to level {} layer {} of {}", FrameCapture::Describe(source), mip,
+		                   layer, FrameCapture::Describe(destination));
 	}
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
@@ -963,6 +979,9 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("upload guest memory to {}", FrameCapture::Describe(image));
+	}
 	if (binding != BindingType::DepthTarget) {
 		if ((binding == BindingType::RenderTarget || binding == BindingType::VideoOut) &&
 		    (info.resources.layers == 0 || info.data.size % info.resources.layers != 0 ||
@@ -1696,6 +1715,11 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	                               range.levelCount == image.info.resources.levels &&
 	                               range.baseArrayLayer == 0 && range.layerCount == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("clear {} level {}+{} layer {}+{}", FrameCapture::Describe(image),
+		                   range.baseMipLevel, range.levelCount, range.baseArrayLayer,
+		                   range.layerCount);
+	}
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
@@ -1930,6 +1954,9 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	barrier.buffer              = download.buffer->Handle();
 	barrier.offset              = download.offset;
 	barrier.size                = range.size;
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("write {} to guest memory", FrameCapture::Describe(image));
+	}
 	m_scheduler.EndRendering();
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
@@ -1976,6 +2003,13 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (FrameCapture::IsRecording()) {
+			FrameCapture::Note("GPU buffer write 0x{:x}+0x{:x} {} {}", address, size,
+			                   image.info.data.address == address
+			                       ? "replaces"
+			                       : "overlaps, without updating,",
+			                   FrameCapture::Describe(image));
+		}
 		if (image.info.data.address != address) {
 			return;
 		}
@@ -2047,6 +2081,10 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		copy.imageSubresource.mipLevel += first;
 		copy.imageSubresource.baseArrayLayer = static_cast<uint32_t>(offset / stride);
 	}
+	if (FrameCapture::IsRecording()) {
+		FrameCapture::Note("DMA copy 0x{:x}+0x{:x} from 0x{:x} into {}", address, size, source,
+		                   FrameCapture::Describe(image));
+	}
 	image.Upload(copies, texels.buffer, texels.offset, texels.size);
 	return true;
 }
@@ -2061,6 +2099,10 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			if (FrameCapture::IsRecording()) {
+				FrameCapture::Note("CPU write 0x{:x}+0x{:x} invalidates {}", address, size,
+				                   FrameCapture::Describe(owner));
+			}
 			owner.MarkCpuDirty();
 			UntrackImage(id);
 			continue;
@@ -2098,6 +2140,7 @@ bool TextureCache::ClearMeta(uint64_t address) {
 	if (found == m_surface_metas.end()) {
 		return false;
 	}
+	FrameCapture::Note("metadata 0x{:x} cleared", address);
 	found->second.clear_mask.set();
 	return true;
 }
@@ -2108,6 +2151,7 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	if (found == m_surface_metas.end() || slice >= found->second.clear_mask.size()) {
 		return false;
 	}
+	FrameCapture::Note("metadata 0x{:x} slice {} clear={}", address, slice, is_clear);
 	found->second.clear_mask.set(slice, is_clear);
 	return true;
 }

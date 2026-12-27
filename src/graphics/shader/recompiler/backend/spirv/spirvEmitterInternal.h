@@ -483,6 +483,9 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
 
+// The values INC and DEC atomics leave in memory: they wrap at `limit`.
+uint32_t AtomicIncrement(EmitterState& state, uint32_t old, uint32_t limit);
+uint32_t AtomicDecrement(EmitterState& state, uint32_t old, uint32_t limit);
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
                                     bool max_value);
 

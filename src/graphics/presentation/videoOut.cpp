@@ -1183,6 +1183,7 @@ bool FlipQueue::Flip() {
 		requests[i - 1].cfg->mutex.Unlock();
 	}
 	if (due) {
+		Graphics::FrameCapture::OnGuestFlip(requests[0].index);
 		Graphics::RenderDocOnGuestFlip(m_presenter.Renderer());
 		if (Config::GraphicsDebugDumpEnabled() &&
 		    Config::GetPrintfDirection() != Config::LogDirection::Silent) {

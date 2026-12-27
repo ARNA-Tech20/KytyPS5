@@ -13473,6 +13473,343 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // The _pck opcodes move raw texel bits, as RDNA2 hardware does: DMASK bit n selects dword n
+  // whatever the T#'s format and DST_SEL say, a narrow texel is zero- or sign-extended, and a
+  // store writes the whole texel. Programs that cannot be translated are skipped, and the work
+  // around them still runs.
+  void CheckPackedImagesAndSkippedShaders() {
+    using F = Prospero::BufferFormat;
+    constexpr const char *name = "PackedImagesAndSkippedShaders";
+    constexpr uintptr_t base = 0x0000000204a00000ull;
+    constexpr uint64_t size = 0x40000;
+    constexpr u32 untouched = 0x5a5a5a5au;
+    constexpr u32 width = 4;
+    constexpr std::array<u32, 4> masks{0x1u, 0x2u, 0xfu, 0xau};
+    struct Format {
+      F format;
+      u32 bytes;
+    };
+    constexpr std::array formats{
+        Format{F::k8UNorm, 1},           Format{F::k8SNorm, 1},
+        Format{F::k8_8UNorm, 2},         Format{F::k16Float, 2},
+        Format{F::k5_6_5UNorm, 2},       Format{F::k8_8_8_8UNorm, 4},
+        Format{F::k8_8_8_8Srgb, 4},      Format{F::k10_10_10_2UNorm, 4},
+        Format{F::k11_11_10Float, 4},    Format{F::k32Float, 4},
+        Format{F::k16_16UNorm, 4},       Format{F::k16_16_16_16Float, 8},
+        Format{F::k32_32UInt, 8},        Format{F::k32_32_32_32Float, 16}};
+    // An ordinary load of the same T# makes one program use both views of the texture.
+    const auto make_reader = [&](u32 opcode, bool mixed) {
+      std::vector<u32> code;
+      AppendVMovU32(&code, 20, 0);
+      AppendVMovU32(&code, 22, 0);
+      AppendVMovU32(&code, 23, 0);
+      for (u32 x = 0; x < width; ++x) {
+        AppendVMovU32(&code, 21, x);
+        for (u32 i = 0; i < masks.size(); ++i) {
+          for (u32 reg = 1; reg <= 4; ++reg)
+            AppendVMovLiteral(&code, reg, untouched);
+          if (mixed) {
+            code.push_back(EncodeMimg0(0x00, 0xf));
+            code.push_back(EncodeMimg1(8, 21));
+          }
+          code.push_back(EncodeMimg0(opcode, masks[i]));
+          code.push_back(EncodeMimg1(1, 21));
+          code.push_back(0xbf8c3f70u);
+          if (mixed) {
+            // Keeps the ordinary load alive without changing the result: min(v8, 0) & 0.
+            code.push_back(EncodeVop2(0x1b, 8, InlineU32(0), 8));
+            code.push_back(EncodeVop2(0x1c, 1, Vgpr(1), 8));
+          }
+          code.push_back(EncodeMubuf0(0x1e, (x * 4u + i) * 16u));
+          code.push_back(EncodeMubuf1(1, 3, 20));
+        }
+      }
+      AppendEnd(&code);
+      return code;
+    };
+    const auto store_value = [](u32 x, u32 dword) {
+      return 0x81c3a5e7u * (x * 4u + dword + 1u) ^ (x << 5u);
+    };
+    const auto make_writer = [&](u32 opcode) {
+      std::vector<u32> code;
+      AppendVMovU32(&code, 22, 0);
+      AppendVMovU32(&code, 23, 0);
+      for (u32 x = 0; x < width; ++x) {
+        AppendVMovU32(&code, 21, x);
+        for (u32 dword = 0; dword < 4; ++dword)
+          AppendVMovLiteral(&code, 1 + dword, store_value(x, dword));
+        code.push_back(EncodeMimg0(opcode, masks[x]));
+        code.push_back(EncodeMimg1(1, 21));
+      }
+      AppendEnd(&code);
+      return code;
+    };
+    std::vector<std::pair<u32, std::vector<u32>>> readers;
+    for (const u32 opcode : {2u, 3u, 4u, 5u})
+      readers.emplace_back(opcode, make_reader(opcode, opcode < 4u));
+    std::vector<std::vector<u32>> writers{make_writer(0x0a), make_writer(0x0b)};
+    // s_movrels_b32 is not implemented.
+    std::vector<u32> unsupported{EncodeSop1(0x2e, 20, 0)};
+    AppendEnd(&unsupported);
+    const auto map_code = [](const std::vector<u32> &code) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    };
+    for (const auto &[opcode, code] : readers) map_code(code);
+    for (const auto &code : writers) map_code(code);
+    map_code(unsupported);
+
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "packed image allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "packed image mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    for (uint64_t i = 0; i < size; ++i)
+      memory[i] = static_cast<uint8_t>((i * 167u + (i >> 8u) * 59u) ^ 0x93u);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &shaders = processor.GetShCtx();
+      uint64_t next_output = base + 0x20000;
+      const auto set_shader = [&](const std::vector<u32> &code) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 16});
+      };
+      const auto set_texture = [&](uint64_t address, F format) {
+        const ShaderTextureResource sharp{{static_cast<u32>(address >> 8u),
+            static_cast<u32>(address >> 40u) | (static_cast<u32>(format) << 20u) |
+                (((width - 1u) & 3u) << 30u),
+            (width - 1u) >> 2u,
+            // A swizzle that no raw access may follow.
+            DstSel(7, 1, 4, 5) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+                (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+            0, 0x00700000u, 0, 0}};
+        for (u32 sgpr = 0; sgpr < 8; ++sgpr)
+          shaders.SetCsUserSgpr(sgpr, sharp.fields[sgpr]);
+      };
+      const auto read = [&](const std::vector<u32> &code, uint64_t address, F format) {
+        set_shader(code);
+        set_texture(address, format);
+        ShaderBufferResource output{};
+        output.UpdateAddress48(next_output);
+        output.fields[2] = width * masks.size() * 16u;
+        output.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(F::k32UInt) << 12u);
+        for (u32 i = 0; i < 4; ++i)
+          shaders.SetCsUserSgpr(12 + i, output.fields[i]);
+        std::vector<u32> actual(width * masks.size() * 4u);
+        LibKernel::Memory::WriteBacking(
+            next_output, std::vector<u32>(actual.size(), 0xeeeeeeeeu).data(),
+            actual.size() * sizeof(u32));
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        context.GetBufferCache().ReadMemory(next_output, actual.size() * sizeof(u32));
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(
+                    next_output, actual.data(), actual.size() * sizeof(u32)),
+                "the packed load output escaped its mapping");
+        next_output += 0x100;
+        return actual;
+      };
+      const auto check = [&](const std::string &what, const std::vector<u32> &actual,
+                             const std::vector<std::array<u32, 4>> &texels, u32 bytes,
+                             bool sign) {
+        for (u32 x = 0; x < width; ++x) {
+          auto dwords = texels[x];
+          if (sign && bytes < 4u) {
+            const u32 shift = 32u - bytes * 8u;
+            dwords[0] = static_cast<u32>(static_cast<int32_t>(dwords[0] << shift) >> shift);
+          }
+          for (u32 i = 0; i < masks.size(); ++i) {
+            std::array<u32, 4> expected;
+            expected.fill(untouched);
+            u32 count = 0;
+            for (u32 dword = 0; dword < 4; ++dword)
+              if (((masks[i] >> dword) & 1u) != 0u) expected[count++] = dwords[dword];
+            for (u32 reg = 0; reg < 4; ++reg) {
+              const auto value = actual[(x * masks.size() + i) * 4u + reg];
+              Require(name, what.c_str(), value == expected[reg],
+                      fmt::format("texel {} dmask {:#x} v{}: {:08x}, expected {:08x}", x,
+                                  masks[i], reg + 1u, value, expected[reg]));
+            }
+          }
+        }
+      };
+      uint64_t address = base;
+      for (const auto &[format, bytes] : formats) {
+        std::vector<std::array<u32, 4>> texels(width);
+        for (u32 x = 0; x < width; ++x)
+          std::memcpy(texels[x].data(), memory + (address - base) + x * bytes, bytes);
+        for (const auto &[opcode, code] : readers)
+          check(fmt::format("load {:#x} format {}", opcode, static_cast<u32>(format)),
+                read(code, address, format), texels, bytes, opcode == 3u || opcode == 5u);
+        address += 0x100;
+        for (const auto &writer : writers) {
+          set_shader(writer);
+          set_texture(address, format);
+          processor.DispatchDirect(1, 1, 1, 0x41u);
+          for (u32 x = 0; x < width; ++x) {
+            std::array<u32, 4> stored{};
+            u32 next = 0;
+            for (u32 dword = 0; dword < 4; ++dword)
+              if (((masks[x] >> dword) & 1u) != 0u) stored[dword] = store_value(x, next++);
+            texels[x] = {};
+            std::memcpy(texels[x].data(), stored.data(), bytes);
+          }
+          check(fmt::format("store format {}", static_cast<u32>(format)),
+                read(readers[0].second, address, format), texels, bytes, false);
+          address += 0x100;
+        }
+      }
+
+      // A program with an unknown instruction and a texture this access cannot have, each used
+      // twice, leave the output alone; the dispatches around them are not affected.
+      const auto &reader = readers[0].second;
+      for (u32 use = 0; use < 2; ++use) {
+        set_shader(unsupported);
+        ShaderComputeInputInfo input{};
+        Require(name, "unsupported program", context.GetPipelineCache().GetComputeProgram(
+                    shaders.GetCs(), input) == nullptr && input.stage.module == nullptr,
+                "a program with an unknown instruction was not skipped");
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        const auto skipped = read(reader, base, F::kBc1UNorm);
+        Require(name, "unsupported texture",
+                std::ranges::all_of(skipped, [](u32 value) { return value == 0xeeeeeeeeu; }),
+                "a dispatch without a usable program wrote its output");
+        std::vector<std::array<u32, 4>> texels(width);
+        for (u32 x = 0; x < width; ++x) std::memcpy(texels[x].data(), memory + x, 1);
+        check("after skipped work", read(reader, base, formats[0].format), texels, 1, false);
+      }
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "packed image release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A capture writes one zip: a line per operation, a picture of each image once nothing goes on
+  // writing it, and a mark on the first one with a checkerboard of empty tiles.
+  void CheckFrameCapture() {
+    using F = Prospero::BufferFormat;
+    constexpr const char *name = "FrameCapture";
+    constexpr uintptr_t base = 0x0000000204b00000ull;
+    constexpr uint64_t size = 0x1000000;
+    constexpr u32 side = 1024;
+    // v0 and v1 are the global texel. The first program leaves every other 128x128 tile empty,
+    // the second copies the image.
+    std::vector<u32> tiles{EncodeSop2(0x1e, 16, 16, InlineU32(3)),
+                           EncodeSop2(0x1e, 17, 17, InlineU32(3)),
+                           EncodeVop2(0x25, 0, 16, 0), EncodeVop2(0x25, 1, 17, 1),
+                           EncodeVop2(0x1d, 2, Vgpr(0), 1), EncodeVop2(0x16, 2, InlineU32(7), 2),
+                           EncodeVop2(0x1b, 2, InlineU32(1), 2)};
+    tiles.push_back(EncodeVop1(0x06, 2, Vgpr(2)));
+    tiles.push_back(EncodeMimg0(0x08, 0x1));
+    tiles.push_back(EncodeMimg1(2, 0));
+    AppendEnd(&tiles);
+    std::vector<u32> copy{tiles.begin(), tiles.begin() + 4};
+    copy.insert(copy.end(), {EncodeMimg0(0x00, 0x1), EncodeMimg1(2, 0), 0xbf8c3f70u,
+                             EncodeMimg0(0x08, 0x1), EncodeMimg1(2, 0, 2)});
+    AppendEnd(&copy);
+    for (const auto *code : {&tiles, &copy})
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &physical) == 0,
+        "frame capture allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, 0x10000) == 0 &&
+        mapped == reinterpret_cast<void *>(base), "frame capture mapping failed");
+    std::memset(mapped, 0, size);
+    std::string archive;
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &shaders = processor.GetShCtx();
+      const auto dispatch = [&](const std::vector<u32> &code) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 8, .num_thread_y = 8, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 16, .tgid_x_en = true,
+                             .tgid_y_en = true, .tidig_comp_cnt = 1});
+        for (u32 texture = 0; texture < 2; ++texture) {
+          const uint64_t address = base + texture * 0x800000ull;
+          const ShaderTextureResource sharp{{static_cast<u32>(address >> 8u),
+              static_cast<u32>(address >> 40u) | (static_cast<u32>(F::k32Float) << 20u) |
+                  (((side - 1u) & 3u) << 30u),
+              ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+              DstSel(4, 0, 0, 1) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+                  (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+              0, 0x00700000u, 0, 0}};
+          for (u32 sgpr = 0; sgpr < 8; ++sgpr)
+            shaders.SetCsUserSgpr(texture * 8u + sgpr, sharp.fields[sgpr]);
+        }
+        processor.DispatchDirect(side / 8u, side / 8u, 1, 0x41u);
+      };
+      auto &capture = context.GetFrameCapture();
+      dispatch(tiles);
+      Require(name, "idle", !FrameCapture::IsActive() && capture.LastFile().empty(),
+              "a capture ran without a request");
+      FrameCapture::Request();
+      dispatch(tiles);
+      Require(name, "waits for a flip", !FrameCapture::IsRecording(),
+              "the capture started in the middle of a guest frame");
+      for (u32 frame = 0; frame < 4; ++frame) {
+        FrameCapture::OnGuestFlip(static_cast<int>(frame % 2u));
+        dispatch(tiles);
+        dispatch(copy);
+      }
+      Require(name, "ends", !FrameCapture::IsActive() && !capture.LastFile().empty(),
+              "the capture did not end after three flips");
+      const auto texel = [&](u32 x, u32 y) {
+        return std::bit_cast<float>(ReadCachedTexel(name, context,
+            context.GetTextureCache().FindImageFromRange(base + 0x800000, side * side * 4u),
+            {static_cast<int32_t>(x), static_cast<int32_t>(y), 0})[0]);
+      };
+      Require(name, "work is unchanged", texel(0, 0) == 0.0f && texel(130, 5) == 1.0f &&
+                  texel(130, 130) == 0.0f && texel(1023, 5) == 1.0f,
+              "the captured dispatches wrote something else");
+      std::ifstream file(capture.LastFile(), std::ios::binary);
+      archive.assign(std::istreambuf_iterator<char>(file), {});
+      file.close();
+      std::filesystem::remove(capture.LastFile());
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    const auto has = [&](std::string_view text) { return archive.find(text) != std::string::npos; };
+    Require(name, "archive", archive.starts_with("PK\x03\x04") && has("capture.txt") &&
+                has("0000_img") && has("0005_img") && !has("0006_img"),
+            "the archive misses the log or one of the six pictures");
+    Require(name, "log", has("#6 dispatch 128x128x1") && !has("#7 ") &&
+                has("==== guest flip, display buffer 1") &&
+                has("First picture with a checkerboard: 0000_img") &&
+                has("128x128 tiles: empty 32/32 : 0/32, mean 0 : 1  <<< CHECKERBOARD"),
+            "the log misses an operation, a flip or the empty tiles");
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "frame capture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckScalarLeafCall() {
     constexpr const char* name = "ScalarLeafCall";
     constexpr uintptr_t base = 0x0000000204800000ull;
@@ -26164,6 +26501,10 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::IMAGE_STORE_MIP:
   case Opcode::IMAGE_ATOMIC_SWAP:
   case Opcode::IMAGE_ATOMIC_ADD:
+  case Opcode::IMAGE_ATOMIC_SUB:
+  case Opcode::IMAGE_ATOMIC_INC:
+  case Opcode::IMAGE_ATOMIC_DEC:
+  case Opcode::IMAGE_ATOMIC_FCMPSWAP:
   case Opcode::IMAGE_ATOMIC_SMIN:
   case Opcode::IMAGE_ATOMIC_SMAX:
   case Opcode::IMAGE_ATOMIC_UMIN:
@@ -49464,6 +49805,49 @@ TestCase ImageStoreAndAtomicUseSeparateBindings() {
   return test;
 }
 
+// SUB, INC, DEC and FCMPSWAP. INC and DEC wrap at the operand; FCMPSWAP keeps a texel that
+// does not match its second operand.
+TestCase ImageAtomicWrapSubAndFloatCompare() {
+  using O = ShaderOpcode;
+  struct Step {
+    u32 opcode, initial, value, compare, result;
+  };
+  constexpr Step steps[] = {
+      {0x12, 3, 5, 0, 0xfffffffeu},          {0x1b, 6, 7, 0, 7},
+      {0x1b, 7, 7, 0, 0},                    {0x1b, 9, 7, 0, 0},
+      {0x1b, 0xffffffffu, 0xffffffffu, 0, 0}, {0x1c, 5, 7, 0, 4},
+      {0x1c, 0, 7, 0, 7},                    {0x1c, 9, 7, 0, 7},
+      {0x1d, 0x3f800000u, 0x40000000u, 0x3f800000u, 0x40000000u},
+      {0x1d, 0x3f800000u, 0x40000000u, 0x3f000000u, 0x3f800000u}};
+  std::vector<u32> code;
+  TestCase test;
+  test.storage_image_r32ui = std::vector<u32>(16, 0);
+  test.expected_storage_image_r32ui = std::vector<u32>(16, 0);
+  for (u32 i = 0; i < static_cast<u32>(std::size(steps)); i++) {
+    const auto &step = steps[i];
+    AppendVMovU32(&code, 20, i & 3u);
+    AppendVMovU32(&code, 21, i >> 2u);
+    AppendVMovU32(&code, 22, 0);
+    AppendVMovLiteral(&code, 0, step.value);
+    AppendVMovLiteral(&code, 1, step.compare);
+    code.push_back(EncodeMimg0(step.opcode, step.opcode == 0x1d ? 0x3 : 0x1, 0, true));
+    code.push_back(EncodeMimg1(0, 20));
+    AppendStoreVgpr(&code, 0, i);
+    test.expected.push_back(step.initial);
+    test.storage_image_r32ui[i] = step.initial;
+    test.expected_storage_image_r32ui[i] = step.result;
+  }
+  AppendEnd(&code);
+  test.name = "ImageAtomicWrapSubAndFloatCompare";
+  test.user_data = MakeStorageTextureData(Prospero::BufferFormat::k32UInt);
+  test.has_user_data = true;
+  test.code = std::move(code);
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_ATOMIC_SUB, O::IMAGE_ATOMIC_INC, O::IMAGE_ATOMIC_DEC,
+                  O::IMAGE_ATOMIC_FCMPSWAP, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.storage_image_rgba = MakeRgbaImage(4, 4);
+  return test;
+}
+
 template <bool signed_format = false> TestCase ImageAtomicVariants() {
   using O = ShaderOpcode;
 
@@ -51301,6 +51685,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageStoreAndAtomicUseSeparateBindings);
   AddCase(ImageAtomicVariants<>);
   AddCase(ImageAtomicVariants<true>);
+  AddCase(ImageAtomicWrapSubAndFloatCompare);
   for (const auto &atomic : ImageAtomicIntegerCases) {
     cases.push_back(ImageAtomicIntegerGlcAndExec(atomic, false));
     cases.push_back(ImageAtomicIntegerGlcAndExec(atomic, true));
@@ -51634,9 +52019,12 @@ void CheckComputeQueueModules(VulkanHarness &vulkan) {
           "async compute recompiled a shader that does not read its queue");
   Require(name, "queue read", compile(queue_read, false)->info.info.reads_queue_id,
           "the graphics module did not record its HW_ID2 queue read");
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-  ExpectFatal(name, [&] { (void)compile(queue_read, true); });
-#endif
+  // The queue a compute queue would read is not known. Its dispatches are left out, each time.
+  Require(name, "async queue read", compile(queue_read, true) == nullptr &&
+              compile(queue_read, true) == nullptr,
+          "a queue read on an async compute queue was not skipped");
+  Require(name, "graphics after a skip", compile(queue_read, false) != nullptr,
+          "a skipped async compute module also removed the graphics one");
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
@@ -59786,6 +60174,13 @@ int main(int argc, char **argv) {
     RunCase(nullptr, ImageSampleA16CompareBiasRdna2AddressOrder());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--packed-image-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, ImageAtomicWrapSubAndFloatCompare());
+    vulkan.CheckPackedImagesAndSkippedShaders();
+    vulkan.CheckFrameCapture();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--indirect-image-only") == 0) {
     CheckImageSamplerSpecialization();
     VulkanHarness vulkan;
@@ -60029,6 +60424,8 @@ int main(int argc, char **argv) {
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
+  vulkan.CheckPackedImagesAndSkippedShaders();
+  vulkan.CheckFrameCapture();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckBvhMirror();

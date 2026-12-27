@@ -74,6 +74,7 @@ struct MemoryInfo {
 	bool                    image_has_mip                                         = false;
 	bool                    image_r128                                            = false;
 	bool                    image_cube                                            = false;
+	Decoder::PackedTexel    image_packed = Decoder::PackedTexel::None;
 	bool                    idxen                                                 = false;
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
@@ -161,6 +162,9 @@ struct ImageResource {
 	bool                          cube              = false;
 	bool                          r128              = false;
 	bool                          heap              = false; // Resident image heap root or kind.
+	// The snapshot's T# has the integer format of the texel's size in place of its own.
+	Decoder::PackedTexel          packed            = Decoder::PackedTexel::None;
+	uint32_t                      packed_bits       = 0; // Texel size of a narrow packed store.
 	uint32_t                      indirect_root     = NoIndirectImage;
 	uint32_t                      indirect_mapping_offset   = 0;
 	uint32_t                      indirect_search_iterations = 0;

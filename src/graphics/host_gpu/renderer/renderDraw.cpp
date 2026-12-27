@@ -832,9 +832,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
-	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
-	// Vertex programs the host cannot run are not compiled.
-	if (state.vertex_info[0].stage.module == nullptr) {
+	if (!m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state)) {
+		FrameCapture::Note("draw skipped, count {}", draw.index_count);
 		return false;
 	}
 	// ArnaSX: with --geometry-task a geometry shader runs only once its guest code moved to the
@@ -892,6 +891,14 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
 		return false;
+	}
+	if (FrameCapture::IsRecording()) {
+		std::array<ImageId, RENDER_COLOR_ATTACHMENTS_MAX + 1u> written {};
+		for (uint32_t i = 0; i < targets.color_count; i++) {
+			written[i] = targets.colors[i].image_id;
+		}
+		written[RENDER_COLOR_ATTACHMENTS_MAX] = targets.depth.image_id;
+		m_context.GetFrameCapture().TakePictures(written);
 	}
 
 	return true;
@@ -1157,6 +1164,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	if (!pipeline.pipeline) {
+		return;
+	}
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
@@ -1263,6 +1273,56 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
 	}
+	if (FrameCapture::IsRecording()) {
+		RecordDraw(buffer, draw, state, mesh_active);
+	}
+}
+
+void RenderExecutor::RecordDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
+                                const DrawRenderState& state, bool mesh) {
+	auto&       capture  = m_context.GetFrameCapture();
+	auto&       textures = m_context.GetTextureCache();
+	const auto& hw       = buffer.GetRegisters();
+	const auto& viewport = hw.GetScreenViewport();
+	const auto& port     = viewport.viewports[0];
+	auto        line     = fmt::format(
+        "draw {}{} count {} instances {} primitive {}, viewport center {:g},{:g} half size "
+        "{:g},{:g}, screen scissor {},{} to {},{}",
+        draw.indexed ? "indexed" : "auto", state.indirect_draw ? " indirect" : "", draw.index_count,
+        draw.instance_count, static_cast<uint32_t>(buffer.GetUserConfig().GetPrimType()),
+        port.xoffset, port.yoffset, port.xscale, port.yscale, viewport.screen_scissor_left,
+        viewport.screen_scissor_top, viewport.screen_scissor_right, viewport.screen_scissor_bottom);
+	for (uint32_t i = 0; i < m_targets.color_count; i++) {
+		const auto& color = m_targets.colors[i];
+		const auto& view  = color.desc.view_info;
+		const auto& blend = hw.GetBlendControl(color.target_slot);
+		line += fmt::format("\n      RT{} {} view {} level {} layer {} mask 0x{:x}{}",
+		                    color.target_slot, FrameCapture::Describe(textures.GetImage(color.image_id)),
+		                    vk::to_string(view.format), view.base_level, view.base_layer,
+		                    render_target_mask_slot(hw.GetRenderTargetMask(), color.target_slot),
+		                    blend.enable ? " blended" : "");
+		capture.Wrote(color.image_id, view.base_level, view.base_layer);
+	}
+	if (const auto& depth = m_targets.depth; depth.image_id) {
+		const auto& view = depth.desc.view_info;
+		line += fmt::format("\n      depth {} test {} write {} compare {}{}",
+		                    FrameCapture::Describe(textures.GetImage(depth.image_id)),
+		                    depth.depth_test_enable, depth.depth_write_enable,
+		                    vk::to_string(depth.depth_compare_op),
+		                    depth.depth_clear_enable ? " clear" : "");
+		if (depth.depth_write_enable || depth.depth_clear_enable) {
+			capture.Wrote(depth.image_id, view.base_level, view.base_layer);
+		}
+	}
+	const auto stages = state.VertexStages();
+	for (size_t i = 0; i < stages.size(); i++) {
+		capture.AddBindings(line, mesh ? "GS" : stages.size() == 1 ? "VS" : "VS/HS/DS",
+		                    m_graphics_bindings.vertex[i]);
+	}
+	if (state.ps_active) {
+		capture.AddBindings(line, "PS", m_graphics_bindings.pixel);
+	}
+	capture.EndOperation(std::move(line));
 }
 
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
@@ -1312,8 +1372,11 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		return true;
 	}
 
+	if (FrameCapture::IsActive()) m_context.GetFrameCapture().BeginOperation();
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
+		FrameCapture::Note("draw done as a metadata operation, depth copy or resolve of 0x{:x}",
+		                   buffer.GetRegisters().GetRenderTarget(0).base.addr);
 		ResetBindings();
 		return true;
 	}
@@ -1403,8 +1466,11 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		return true;
 	}
 
+	if (FrameCapture::IsActive()) m_context.GetFrameCapture().BeginOperation();
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
+		FrameCapture::Note("draw done as a metadata operation, depth copy or resolve of 0x{:x}",
+		                   buffer.GetRegisters().GetRenderTarget(0).base.addr);
 		ResetBindings();
 		return true;
 	}

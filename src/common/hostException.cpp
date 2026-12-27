@@ -1,5 +1,7 @@
 #include "common/hostException.h"
 
+#include "common/assert.h"
+
 #include <atomic>
 #include <cstdio>
 
@@ -139,6 +141,7 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	info.r14              = registers->R14;
 	info.r15              = registers->R15;
 
+	const Common::FatalScope fatal;
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
 		return EXCEPTION_CONTINUE_EXECUTION;
@@ -219,6 +222,7 @@ static void SignalHandler(int signal_number, siginfo_t* signal_info, void* nativ
 		info.access_violation_vaddr = reinterpret_cast<uint64_t>(signal_info->si_addr);
 	}
 
+	const Common::FatalScope fatal;
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
 		return;

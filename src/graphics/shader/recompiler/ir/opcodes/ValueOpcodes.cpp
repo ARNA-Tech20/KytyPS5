@@ -273,6 +273,9 @@ ImageOpcodeInfo ImageOpcodeInfoOf(ValueOpcode opcode) {
 		case ValueOpcode::ImageAtomicSwap64:
 		case ValueOpcode::ImageAtomicIAdd32:
 		case ValueOpcode::ImageAtomicIAdd64:
+		case ValueOpcode::ImageAtomicISub32:
+		case ValueOpcode::ImageAtomicInc32:
+		case ValueOpcode::ImageAtomicDec32:
 		case ValueOpcode::ImageAtomicSMin32:
 		case ValueOpcode::ImageAtomicUMin32:
 		case ValueOpcode::ImageAtomicUMin64:
