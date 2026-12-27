@@ -96,8 +96,19 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	void               MarkGpuModified() noexcept {
+        m_gpu_modified      = true;
+        m_maybe_overwritten = false;
+        m_gpu_write = gpu_writes.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	}
+	// Orders GPU writes between images: overlapping images reach memory oldest first.
+	[[nodiscard]] uint64_t GpuWriteOrder() const noexcept { return m_gpu_write; }
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
+
+	// Set when a shader could have written the memory of a GPU-written image through a buffer
+	// that covers much more: neither the image nor the buffer is known to be the newer one.
+	[[nodiscard]] bool IsMaybeOverwritten() const noexcept { return m_maybe_overwritten; }
+	void               MarkMaybeOverwritten() noexcept { m_maybe_overwritten = true; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
@@ -138,6 +149,7 @@ public:
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
 	static inline std::atomic<uint64_t>   serials {0};
+	static inline std::atomic<uint64_t>   gpu_writes {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
 	const uint64_t   serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -173,10 +185,12 @@ private:
 	GraphicContext&   m_graphics;
 	CommandScheduler& m_scheduler;
 	uint64_t          m_maybe_cpu_hash  = 0;
+	uint64_t          m_gpu_write         = 0;
 	bool              m_cpu_dirty       = false;
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;
+	bool              m_maybe_overwritten = false;
 };
 
 namespace ImageOps {

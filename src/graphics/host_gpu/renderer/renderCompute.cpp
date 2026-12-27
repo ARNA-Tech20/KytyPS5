@@ -292,6 +292,21 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
+	(void)Attempt("Dispatch", [&] {
+		EmitDispatchDirect(buffer, thread_group_x, thread_group_y, thread_group_z, mode,
+		                   async_compute);
+	});
+}
+
+void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+                                      bool async_compute) {
+	(void)Attempt("Indirect dispatch",
+	              [&] { EmitDispatchIndirect(buffer, args_addr, mode, async_compute); });
+}
+
+void RenderExecutor::EmitDispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
+                                        uint32_t thread_group_y, uint32_t thread_group_z,
+                                        uint32_t mode, bool async_compute) {
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -404,6 +419,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
+	InvalidateWrittenImages(std::span {&descriptor_stage, 1u});
 	RebindBuffers(bindings);
 
 	const auto vk_buffer = buffer.Handle();
@@ -513,8 +529,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	ResetBindings();
 }
 
-void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
-                                      bool async_compute) {
+void RenderExecutor::EmitDispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+                                          bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
@@ -560,6 +576,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	RebindImages(bindings);
+	InvalidateWrittenImages(std::span {&descriptor_stage, 1u});
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
 	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);

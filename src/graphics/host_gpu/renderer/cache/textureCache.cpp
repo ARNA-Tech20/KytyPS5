@@ -773,29 +773,16 @@ bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
 	       !TextureCache::SameBacking(cached, requested, false);
 }
 
-bool Publish(TextureCache& cache, Image& image) {
-	if (!cache.CanDownload(image)) {
-		return false;
-	}
-	// ObtainBuffer preserves padding and records ownership before the GPU-only transfer.
-	auto [buffer, offset] =
-	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
-	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
-	image.ClearGpuModified();
-	image.MarkBufferModified();
-	return true;
-}
-
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
-		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
+		if (merged && merged->SafeToDownload() && !cache.PublishImage(*merged)) {
 			return;
 		}
-		if (!Publish(cache, cached)) {
+		if (!cache.PublishImage(cached)) {
 			return;
 		}
 		if (merged) {
@@ -2000,22 +1987,89 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
-void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
-	std::scoped_lock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+bool TextureCache::PublishImage(Image& image) {
+	if (!CanDownload(image)) {
+		return false;
+	}
+	// ObtainBuffer preserves padding and records ownership before the GPU-only transfer.
+	auto [buffer, offset] =
+	    m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
+	DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
+	image.ClearGpuModified();
+	image.MarkBufferModified();
+	return true;
+}
+
+bool TextureCache::HoldsOnlyCopy(const Image& image) const {
+	return !image.depth_id && image.SafeToDownload() && !image.IsMaybeOverwritten() &&
+	       CanDownload(image);
+}
+
+void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferWrite write) {
+	std::scoped_lock     lock {m_lock};
+	std::vector<ImageId> written;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+		const auto& data = image.info.data;
+		bool        take = data.address == address;
+		if (!take && !image.depth_id && CanDownload(image)) {
+			// A binding that begins outside the image and is larger than it says nothing about
+			// this image: games bind whole pools for writing. An image the same draw or dispatch
+			// writes keeps those writes.
+			const bool likely = write == BufferWrite::Range ||
+			                    ((address > data.address || size <= data.size) &&
+			                     !image.binding.is_target && !image.binding.shader_write);
+			take = likely && (!image.SafeToDownload() || HoldsOnlyCopy(image));
+			if (!likely) {
+				image.MarkMaybeOverwritten();
+			}
+		}
 		if (FrameCapture::IsRecording()) {
 			FrameCapture::Note("GPU buffer write 0x{:x}+0x{:x} {} {}", address, size,
-			                   image.info.data.address == address
-			                       ? "replaces"
-			                       : "overlaps, without updating,",
+			                   take ? "updates" : "overlaps, without updating,",
 			                   FrameCapture::Describe(image));
 		}
-		if (image.info.data.address != address) {
-			return;
+		if (take) {
+			written.push_back(id);
 		}
-		image.ClearGpuModified();
-		image.MarkBufferModified();
 	});
+	std::ranges::sort(written, {},
+	                  [this](ImageId id) { return m_slot_images[id].GpuWriteOrder(); });
+	for (const auto id: written) {
+		auto&       image = m_slot_images[id];
+		const auto& data  = image.info.data;
+		const bool  replaced =
+		    write == BufferWrite::Range && address <= data.address && data.End() <= address + size;
+		if (replaced || !HoldsOnlyCopy(image) || !PublishImage(image)) {
+			image.ClearGpuModified();
+			image.MarkBufferModified();
+		}
+	}
+}
+
+bool TextureCache::IsPartOfGpuImage(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	bool             part = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		const auto& data = image.info.data;
+		part = (address > data.address || address + size < data.End()) && HoldsOnlyCopy(image);
+		return part;
+	});
+	return part;
+}
+
+void TextureCache::PublishOverlaps(uint64_t address, uint64_t size) {
+	std::scoped_lock     lock {m_lock};
+	std::vector<ImageId> written;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+		if (image.info.data.address != address && HoldsOnlyCopy(image)) {
+			written.push_back(id);
+		}
+	});
+	std::ranges::sort(written, {},
+	                  [this](ImageId id) { return m_slot_images[id].GpuWriteOrder(); });
+	for (const auto id: written) {
+		(void)PublishImage(m_slot_images[id]);
+	}
 }
 
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {

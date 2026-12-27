@@ -443,6 +443,7 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 }
 
 uint32_t ImageHeap::Allocate() {
+	const Common::FatalScope fatal; // The view being filled cannot be left half done.
 	auto& scheduler = m_context.GetCommandScheduler();
 	while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
 		m_free.push_back(m_retired.front().second);
@@ -501,17 +502,31 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
+	// Only the work on one texture can be given up on, not the lists it is on.
+	const Common::FatalScope fatal;
+	const auto               attempt = [](auto&& work) {
+        try {
+            const Common::RecoverableScope recoverable;
+            work();
+            return true;
+        } catch (const Common::RecoverableError& error) {
+            ReportSkipped("Texture of an image heap", error.what());
+        }
+        return false;
+	};
 	auto& textures = m_context.GetTextureCache();
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 		const auto id = CurrentImage(change);
 		if (id) {
-			textures.UpdateImage(id);
-			const auto& image = textures.m_slot_images[id];
-			if (const auto stencil = textures.FindStencilPlane(image, image.info.stencil)) {
-				textures.UpdateImage(stencil);
-			}
+			(void)attempt([&] {
+				textures.UpdateImage(id);
+				const auto& image = textures.m_slot_images[id];
+				if (const auto stencil = textures.FindStencilPlane(image, image.info.stencil)) {
+					textures.UpdateImage(stencil);
+				}
+			});
 			m_away.emplace_back(change.serial, id);
 		}
 		return static_cast<bool>(id);
@@ -521,7 +536,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto& key = element.key;
 		const auto resource = IR::ImageHeapResource(
 		    {.dimension = key.dimension, .depth_compare = key.depth_view, .r128 = key.r128}, element.kind);
-		return executor.ResolveTexture(resource, element.key.value);
+		// A texture that cannot be made reads as null, like one that is not mapped.
+		TextureBinding binding;
+		if (!attempt([&] { binding = executor.ResolveTexture(resource, element.key.value); })) {
+			binding = {};
+		}
+		return binding;
 	};
 	// A listed element whose descriptor resolves to another image is stale; true once it leaves
 	// the list. A held element whose texture is unmapped stays null.
@@ -557,7 +577,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			element.image      = binding.image_id;
 			element.serial     = image.serial;
 			binding.layout     = image.ReadLayout();
-			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
+			if (!attempt([&] {
+				    binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
+			    })) {
+				binding.image_view = nullptr;
+			}
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {

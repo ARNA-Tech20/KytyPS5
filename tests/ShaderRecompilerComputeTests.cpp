@@ -9669,23 +9669,19 @@ public:
             texture_cache, scheduler.Current(), buffer_alias_image,
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
         const auto write_address = buffer_alias_desc.info.data.address + write_offset;
+        texture_cache.InvalidateMemoryFromGPU(write_address, sizeof(uint32_t),
+                                              TextureCache::BufferWrite::Range);
         auto writable = resources.GetBufferCache().ObtainBuffer(
             write_address, sizeof(uint32_t), true, false);
         Require(name, "image alias buffer allocation", writable.first != nullptr,
                 "failed to allocate the image alias write buffer");
         writable.first->Fill(writable.second, sizeof(uint32_t), buffer_alias_write_value);
-        texture_cache.InvalidateMemoryFromGPU(write_address, sizeof(uint32_t));
         (void)texture_cache.FindTexture(buffer_alias_image, buffer_alias_desc);
-        const bool exact_base = write_offset == 0;
-        const uint32_t read_texels = exact_base ? 1 : 3;
-        Require(name, exact_base ? "exact-base buffer write refresh"
-                                 : "overlapping buffer preserves untouched texels",
-                ReadCachedTexel(name, context, buffer_alias_image, {},
-                                {read_texels, 1, 1}) ==
-                    std::vector<u32>(read_texels, exact_base ? buffer_alias_write_value
-                                                           : buffer_alias_image_value),
-                exact_base ? "exact-base buffer write did not refresh the native image"
-                           : "overlapping buffer write replaced untouched GPU image texels");
+        std::vector<u32> expected(4, buffer_alias_image_value);
+        expected[write_offset / sizeof(uint32_t)] = buffer_alias_write_value;
+        Require(name, "buffer write under a GPU-written image",
+                ReadCachedTexel(name, context, buffer_alias_image, {}, {4, 1, 1}) == expected,
+                "a buffer write did not change exactly the texels it covers");
       }
 
       constexpr uint64_t exact_buffer_offset = 0x90000;
@@ -9753,10 +9749,10 @@ public:
           Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
           {1, 1, 1}, 1, 4, 1);
       const auto clear_image = texture_cache.FindImage(clear_desc);
+      texture_cache.InvalidateMemoryFromGPU(base + 0x6000, sizeof(clear_source),
+                                            TextureCache::BufferWrite::Binding);
       auto buffer_write = resources.GetBufferCache().ObtainBuffer(
           base + 0x6000, sizeof(clear_source), true, true);
-      texture_cache.InvalidateMemoryFromGPU(base + 0x6000,
-                                            sizeof(clear_source));
       Require(name, "buffer-write ownership",
               buffer_write.first != nullptr &&
                   texture_cache.GetImage(clear_image).IsBufferModified(),
@@ -11225,6 +11221,8 @@ public:
                   texture_cache.GetImage(exact_image).IsGpuModified(),
               "image ownership discarded or conflicted with disjoint dirty "
               "Buffer bytes on the same tracker page");
+      texture_cache.InvalidateMemoryFromGPU(base + exact_image_offset, sizeof(uint32_t),
+                                            TextureCache::BufferWrite::Range);
       auto exact_buffer = resources.GetBufferCache().ObtainBuffer(
           base + exact_image_offset, sizeof(uint32_t), true);
       Require(name, "overlapping buffer ownership allocation",
@@ -11232,8 +11230,6 @@ public:
               "failed to create the overlapping dirty Buffer owner");
       exact_buffer.first->Fill(exact_buffer.second, sizeof(uint32_t),
                                dirty_sibling_value);
-      texture_cache.InvalidateMemoryFromGPU(base + exact_image_offset,
-                                            sizeof(uint32_t));
       Libs::Graphics::Buffer exact_download(
           m_runtime_context, scheduler, MemoryUsage::DeviceLocal,
           base + exact_image_offset, AllFlags, sizeof(uint32_t));
@@ -11394,6 +11390,9 @@ public:
       TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
       const auto submit_readback_image =
           texture_cache.FindImage(submit_readback_desc);
+      texture_cache.InvalidateMemoryFromGPU(submit_readback_desc.info.data.address,
+                                            submit_readback_desc.info.data.size,
+                                            TextureCache::BufferWrite::Range);
       auto submit_buffer = resources.GetBufferCache().ObtainBuffer(
           submit_readback_desc.info.data.address,
           submit_readback_desc.info.data.size, true);
@@ -11402,9 +11401,6 @@ public:
               "failed to create the older GPU Buffer contents");
       submit_buffer.first->Fill(submit_buffer.second, sizeof(uint32_t),
                                 submit_readback_stale);
-      texture_cache.InvalidateMemoryFromGPU(
-          submit_readback_desc.info.data.address,
-          submit_readback_desc.info.data.size);
       (void)texture_cache.FindTexture(submit_readback_image,
                                       submit_readback_desc);
       Require(name, "linear submit image clear",
@@ -13586,9 +13582,10 @@ public:
                              .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
                              .wave_size = 64, .user_sgpr = 16});
       };
+      u32 min_lod = 0;
       const auto set_texture = [&](uint64_t address, F format) {
         const ShaderTextureResource sharp{{static_cast<u32>(address >> 8u),
-            static_cast<u32>(address >> 40u) | (static_cast<u32>(format) << 20u) |
+            static_cast<u32>(address >> 40u) | (min_lod << 8u) | (static_cast<u32>(format) << 20u) |
                 (((width - 1u) & 3u) << 30u),
             (width - 1u) >> 2u,
             // A swizzle that no raw access may follow.
@@ -13671,8 +13668,9 @@ public:
         }
       }
 
-      // A program with an unknown instruction and a texture this access cannot have, each used
-      // twice, leave the output alone; the dispatches around them are not affected.
+      // A program with an unknown instruction, a texture this access cannot have and one that
+      // cannot be made, each used twice, leave the output alone; the dispatches around them are
+      // not affected.
       const auto &reader = readers[0].second;
       for (u32 use = 0; use < 2; ++use) {
         set_shader(unsupported);
@@ -13685,6 +13683,13 @@ public:
         Require(name, "unsupported texture",
                 std::ranges::all_of(skipped, [](u32 value) { return value == 0xeeeeeeeeu; }),
                 "a dispatch without a usable program wrote its output");
+        // Its minimum LOD of one lies past its only level.
+        min_lod = 0x100;
+        const auto unmade = read(reader, base, formats[0].format);
+        min_lod = 0;
+        Require(name, "unsupported texture view",
+                std::ranges::all_of(unmade, [](u32 value) { return value == 0xeeeeeeeeu; }),
+                "a dispatch without a usable texture wrote its output");
         std::vector<std::array<u32, 4>> texels(width);
         for (u32 x = 0; x < width; ++x) std::memcpy(texels[x].data(), memory + x, 1);
         check("after skipped work", read(reader, base, formats[0].format), texels, 1, false);
@@ -13696,6 +13701,226 @@ public:
     context.ShutdownGpu();
     Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
             "packed image release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A GPU buffer write into an image's memory changes the texels it covers and no others, wherever
+  // the write begins and whether memory or only the image holds the contents.
+  void CheckBufferWritesUnderImages() {
+    using F = Prospero::BufferFormat;
+    using Tile = Prospero::TileMode;
+    constexpr const char *name = "BufferWritesUnderImages";
+    constexpr uintptr_t base = 0x0000000206b00000ull;
+    constexpr uint64_t size = 0x8000000;
+    constexpr u32 side = 256;
+    constexpr uint64_t image_bytes = side * side * sizeof(u32);
+    // Every group of the atomic adds one from each of its threads.
+    constexpr u32 threads = 64;
+    constexpr u32 from_memory = 0x3f800000u, from_gpu = 0x40800000u, written = 0x40000000u;
+    // v0 and v1 are the global texel.
+    const std::vector<u32> texel{EncodeSop2(0x1e, 16, 16, InlineU32(3)),
+                                 EncodeSop2(0x1e, 17, 17, InlineU32(3)),
+                                 EncodeVop2(0x25, 0, 16, 0), EncodeVop2(0x25, 1, 17, 1)};
+    auto copy = texel;
+    copy.insert(copy.end(), {EncodeMimg0(0x00, 0x1), EncodeMimg1(2, 0), 0xbf8c3f70u,
+                             EncodeMimg0(0x08, 0x1), EncodeMimg1(2, 0, 2)});
+    AppendEnd(&copy);
+    auto fill = texel;
+    AppendVMovLiteral(&fill, 2, from_gpu);
+    fill.insert(fill.end(), {EncodeMimg0(0x08, 0x1), EncodeMimg1(2, 0, 0)});
+    // Stores at most the first word of the buffer, after filling the image where asked to.
+    const auto make_store = [](std::vector<u32> code, u32 opcode, u32 value) {
+      AppendVMovU32(&code, 20, 0);
+      AppendVMovLiteral(&code, 1, value);
+      code.push_back(EncodeMubuf0(opcode, 0));
+      code.push_back(EncodeMubuf1(1, 3, 20));
+      AppendEnd(&code);
+      return code;
+    };
+    const auto store = make_store({}, 0x1c, written);
+    const auto add = make_store({}, 0x32, 1);
+    const auto fill_and_store = make_store(fill, 0x1c, written);
+    AppendEnd(&fill);
+    // Copies the first word of a formatted buffer to texel 0,0 of the image.
+    std::vector<u32> load;
+    AppendVMovU32(&load, 20, 0);
+    AppendVMovU32(&load, 0, 0);
+    AppendVMovU32(&load, 1, 0);
+    load.insert(load.end(), {EncodeMubuf0(0x00, 0), EncodeMubuf1(2, 3, 20), 0xbf8c3f70u,
+                             EncodeMimg0(0x08, 0x1), EncodeMimg1(2, 0, 0)});
+    AppendEnd(&load);
+    for (const auto *code : std::initializer_list<const std::vector<u32> *>{
+             &copy, &fill, &store, &add, &fill_and_store, &load})
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &physical) == 0,
+            "image allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, size, 0x3, 0x10, physical, 0x10000) == 0 && mapped == reinterpret_cast<void *>(base),
+            "image mapping failed");
+    std::fill_n(static_cast<u32 *>(mapped), size / sizeof(u32), from_memory);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &shaders = processor.GetShCtx();
+      auto &textures = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+      const auto set_texture = [&](u32 index, uint64_t address, Tile tile) {
+        const ShaderTextureResource sharp{
+            {static_cast<u32>(address >> 8u),
+             static_cast<u32>(address >> 40u) | (static_cast<u32>(F::k32Float) << 20u) |
+                 (((side - 1u) & 3u) << 30u),
+             ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+             DstSel(4, 0, 0, 1) | (static_cast<u32>(tile) << 20u) |
+                 (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+             0, 0x00700000u, 0, 0}};
+        for (u32 i = 0; i < 8; ++i) shaders.SetCsUserSgpr(index * 8u + i, sharp.fields[i]);
+      };
+      const auto dispatch = [&](const std::vector<u32> &code, u32 groups) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 8,
+                             .num_thread_y = 8,
+                             .num_thread_z = 1,
+                             .wave_size = 64,
+                             .user_sgpr = 16,
+                             .tgid_x_en = true,
+                             .tgid_y_en = true,
+                             .tidig_comp_cnt = 1});
+        processor.DispatchDirect(groups, groups, 1, 0x41u);
+      };
+      // Shares the user data of the second texture, which these programs do not read.
+      const auto set_buffer = [&](uint64_t address, uint64_t bytes) {
+        ShaderBufferResource buffer{};
+        buffer.UpdateAddress48(address);
+        buffer.fields[2] = static_cast<u32>(bytes);
+        // Bounds mode 3 checks the byte offset against the record count.
+        buffer.fields[3] = DstSel(4, 5, 6, 7) | (static_cast<u32>(F::k32Float) << 12u) |
+                           (3u << 28u);
+        for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(12 + i, buffer.fields[i]);
+      };
+      const auto fill_image = [&](uint64_t image, Tile tile) {
+        set_texture(0, image, tile);
+        dispatch(fill, side / 8u);
+      };
+      uint64_t next = base;
+      const auto allocate = [&] {
+        const auto address = next;
+        next += image_bytes;
+        Require(name, "test memory", next <= base + size, "the test ran out of mapped memory");
+        return address;
+      };
+      // Reads two texels the way a shader does, through a copy to a new image.
+      const auto expect = [&](const std::string &what, uint64_t image, Tile tile,
+                              vk::Offset3D changed, u32 changed_value, u32 other_value) {
+        const auto out = allocate();
+        set_texture(0, image, tile);
+        set_texture(1, out, Tile::kLinear);
+        dispatch(copy, side / 8u);
+        const auto read = [&](vk::Offset3D offset) {
+          return ReadCachedTexel(name, context, textures.FindImageFromRange(out, image_bytes),
+                                 offset)[0];
+        };
+        const auto first = read(changed), second = read({200, 200, 0});
+        Require(name, what.c_str(), first == changed_value && second == other_value,
+                fmt::format("written texel {:08x}, expected {:08x}; untouched texel {:08x}, "
+                            "expected {:08x}", first, changed_value, second, other_value));
+      };
+
+      enum class Write { Store, Add, Copy, Fill };
+      const auto source = allocate();
+      std::fill_n(reinterpret_cast<u32 *>(source), 0x4000, written);
+      for (const auto tile : {Tile::kLinear, Tile::kStandard64KB}) {
+        for (const bool gpu : {false, true}) {
+          for (const auto write : {Write::Store, Write::Add, Write::Copy, Write::Fill}) {
+            for (const uint64_t offset : {0x0u, 0x10000u, 0x20000u}) {
+              for (const uint64_t bytes : {0x100u, 0x10000u}) {
+                const auto image = allocate();
+                if (gpu) fill_image(image, tile);
+                const auto before = gpu ? from_gpu : from_memory;
+                const auto block = static_cast<int32_t>(offset / 0x10000u);
+                const auto changed = tile == Tile::kLinear
+                                         ? vk::Offset3D{0, block * 64, 0}
+                                         : vk::Offset3D{(block % 2) * 128, (block / 2) * 128, 0};
+                expect("image before the write", image, tile, changed, before, before);
+                auto after = written;
+                switch (write) {
+                case Write::Store:
+                case Write::Add:
+                  set_buffer(image + offset, bytes);
+                  dispatch(write == Write::Add ? add : store, 1);
+                  if (write == Write::Add) after = before + threads;
+                  break;
+                case Write::Copy:
+                  buffers.CopyBuffer(image + offset, source, bytes, false, false);
+                  break;
+                case Write::Fill:
+                  buffers.FillBuffer(image + offset, bytes, written, false);
+                  break;
+                }
+                expect(fmt::format("write {} of {:#x} bytes at {:#x} into a {} image {}",
+                                   static_cast<int>(write), bytes, offset,
+                                   tile == Tile::kLinear ? "linear" : "tiled",
+                                   gpu ? "the GPU wrote" : "from memory"),
+                       image, tile, changed, after, before);
+              }
+            }
+          }
+        }
+      }
+
+      // Copies and small formatted reads that begin anywhere in a GPU-written image read it.
+      for (const uint64_t offset : {0x0u, 0x10000u, 0x20100u}) {
+        const auto image = allocate(), target = allocate();
+        fill_image(image, Tile::kLinear);
+        buffers.CopyBuffer(target, image + offset, 0x100, false, false);
+        expect(fmt::format("copy from {:#x} in a GPU-written image", offset), target,
+               Tile::kLinear, {0, 0, 0}, from_gpu, from_memory);
+      }
+      {
+        const auto image = allocate(), target = allocate();
+        fill_image(image, Tile::kLinear);
+        set_texture(0, target, Tile::kLinear);
+        set_buffer(image, 0x100);
+        dispatch(load, 1);
+        expect("small formatted read of a GPU-written image", target, Tile::kLinear, {0, 0, 0},
+               from_gpu, from_memory);
+      }
+
+      // A pool bound for writing leaves the images inside it alone, and an image keeps what the
+      // dispatch that binds its memory as a buffer writes to it.
+      const auto pool = allocate(), inside = allocate();
+      (void)allocate();
+      fill_image(inside, Tile::kLinear);
+      set_buffer(pool, image_bytes * 3);
+      dispatch(store, 1);
+      Require(name, "image inside a written pool",
+              textures.GetImage(textures.FindImageFromRange(inside, image_bytes)).IsGpuModified(),
+              "a pool bound for writing took over an image it does not begin in");
+      expect("image inside a written pool", inside, Tile::kLinear, {0, 0, 0}, from_gpu, from_gpu);
+      const auto shared = allocate();
+      set_texture(0, shared, Tile::kLinear);
+      set_buffer(shared + 0x10000, 0x100);
+      dispatch(fill_and_store, side / 8u);
+      expect("image the same dispatch writes", shared, Tile::kLinear, {0, 0, 0}, from_gpu,
+             from_gpu);
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "image release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -17653,26 +17878,31 @@ public:
                                                   stencil.size) &&
                     std::equal(stencil_words.begin(), stencil_words.end(), source_words),
                 "a copy into a stencil plane lost its bytes");
-        // Copies that end or start inside a level, or land in a CPU-dirty image or in a range a
-        // buffer holds, keep the CPU path.
+        // Copies that end or start inside a level, or land in a range a buffer holds, go through
+        // the buffer cache and keep what only the image held around them.
         LibKernel::Memory::InstallGpuResources(&resources);
         texture_cache.MarkGpuWritten(atlas.image_id);
         buffer_cache.CopyBuffer(atlas_address, source_address, 0x1800, false, false);
-        texture_cache.MarkGpuWritten(atlas.image_id);
+        (void)texture_cache.FindTexture(atlas.image_id, atlas.desc);
         buffer_cache.CopyBuffer(atlas_address + 0x1800, source_address + 0x1800, 0x800, false,
                                 false);
+        (void)texture_cache.FindTexture(atlas.image_id, atlas.desc);
         buffer_cache.CopyBuffer(atlas_address + slice_size, source_address, 0x1000, false, false);
         (void)buffer_cache.ObtainBuffer(atlas_address, 2 * slice_size, false);
-        texture_cache.MarkGpuWritten(atlas.image_id);
+        (void)texture_cache.FindTexture(atlas.image_id, atlas.desc);
         buffer_cache.CopyBuffer(atlas_address + slice_size + 0x1000, source_address + 0x1000,
                                 0x1000, false, false);
+        buffer_cache.ReadMemory(atlas_address, 2 * slice_size);
         LibKernel::Memory::InstallGpuResources(nullptr);
+        const auto kept = [](uint32_t word) { return word == gpu_value; };
         Require(name, "copies the image cannot take",
                 LibKernel::Memory::TryReadBacking(atlas_address, words.data(), 2 * slice_size) &&
                     std::equal(words.begin(), words.begin() + 0x800, source_words) &&
                     std::equal(words.begin() + slice_words, words.begin() + slice_words + 0x800,
-                               source_words),
-                "a copy the image cannot take whole skipped guest memory");
+                               source_words) &&
+                    std::all_of(words.begin() + 0x800, words.begin() + slice_words, kept) &&
+                    std::all_of(words.begin() + slice_words + 0x800, words.end(), kept),
+                "a copy the image cannot take whole missed memory or lost the texels around it");
       }
 
       const auto set_image_bindings = [](ShaderRecompiler::IR::Program &program) {
@@ -22891,7 +23121,7 @@ public:
       RenderExecutorTestAccess::DrawAuto(
           executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-      // Vertex-stage buffer writes still run, so that draw resolves the target.
+      // Vertex-stage buffer writes still run, so that draw resolves the target, and is left out.
       ExpectFatal("EmptyScissorVertexBufferWrite", [&] {
         auto code = native_vertex;
         code.insert(code.end() - 1, {EncodeMubuf0(0x1c), EncodeMubuf1(0, 2, 0)});
@@ -22907,6 +23137,7 @@ public:
                                      (static_cast<u32>(Prospero::BufferFormat::k32Float) << 12u));
         RenderExecutorTestAccess::DrawAuto(
             executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        EXIT("the draw was left out without closing the process\n");
       });
 #endif
       registers.SetScreenScissor(0, 0, extent, extent);
@@ -50698,6 +50929,85 @@ GraphicsCase GraphicsDsAddtidScratchExport() {
            O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
 }
 
+// LDS belongs to the invocation in a pixel shader, where SPIR-V has no atomics.
+GraphicsCase GraphicsDsAtomicsOnPrivateLds() {
+  using O = ShaderOpcode;
+  struct Step {
+    u32 op;
+    u32 data0;
+    u32 data1;
+  };
+  constexpr std::array<Step, 16> steps{{{0x20, 7, 0},
+                                        {0x21, 2, 0},
+                                        {0x22, 60, 0},
+                                        {0x23, 50, 0},
+                                        {0x24, 9, 0},
+                                        {0x25, 0xfffffffdu, 0},
+                                        {0x28, 4, 0},
+                                        {0x29, 0xff, 0},
+                                        {0x2a, 0x100, 0},
+                                        {0x2b, 0x0f, 0},
+                                        {0x30, 0x1f2, 0x40},
+                                        {0x30, 1, 0x50},
+                                        {0x2d, 0x33, 0},
+                                        {0x27, 0x20, 0},
+                                        {0x26, 0x21, 0},
+                                        {0x33, std::bit_cast<u32>(2.0f), 0}}};
+  const auto apply = [](const Step &step, u32 old) -> u32 {
+    switch (step.op) {
+      case 0x20: return old + step.data0;
+      case 0x21: return old - step.data0;
+      case 0x22: return step.data0 - old;
+      case 0x23: return old >= step.data0 ? 0 : old + 1;
+      case 0x24: return old == 0 || old > step.data0 ? step.data0 : old - 1;
+      case 0x25: return static_cast<u32>(std::min<int32_t>(old, step.data0));
+      case 0x26: return static_cast<u32>(std::max<int32_t>(old, step.data0));
+      case 0x27: return std::min(old, step.data0);
+      case 0x28: return std::max(old, step.data0);
+      case 0x29: return old & step.data0;
+      case 0x2a: return old | step.data0;
+      case 0x2b: return old ^ step.data0;
+      case 0x2d: return step.data0;
+      case 0x30: return old == step.data0 ? step.data1 : old;
+      default: return std::bit_cast<u32>(std::max(std::bit_cast<float>(old),
+                                                  std::bit_cast<float>(step.data0)));
+    }
+  };
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 0, 0);
+  AppendVMovLiteral(&code, 1, 5);
+  AppendVMovLiteral(&code, 8, 0);
+  AppendVMovLiteral(&code, 9, 0);
+  code.push_back(EncodeDs0(0x0d));
+  code.push_back(EncodeDs1(0, 1, 0));
+  u32 memory = 5;
+  std::array<u32, 2> sums{};
+  for (u32 i = 0; i < steps.size(); i++) {
+    AppendVMovLiteral(&code, 1, steps[i].data0);
+    AppendVMovLiteral(&code, 2, steps[i].data1);
+    code.push_back(EncodeDs0(steps[i].op));
+    code.push_back(EncodeDs1Ex(3, 2, 1, 0));
+    AppendVMovLiteral(&code, 4, 0xffff);
+    code.push_back(EncodeVop2(0x1b, 3, Vgpr(3), 4));
+    code.push_back(EncodeVop2(0x25, 8 + i % 2, Vgpr(3), 8 + i % 2));
+    sums[i % 2] += memory & 0xffffu;
+    memory = apply(steps[i], memory);
+  }
+  code.push_back(EncodeDs0(0x36));
+  code.push_back(EncodeDs1(10, 0, 0));
+  code.push_back(EncodeVop1(0x06, 8, Vgpr(8)));
+  code.push_back(EncodeVop1(0x06, 9, Vgpr(9)));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(8, 9, 10, 10));
+  AppendEnd(&code);
+  return {"GraphicsDsAtomicsOnPrivateLds",
+          code,
+          {std::bit_cast<u32>(static_cast<float>(sums[0])),
+           std::bit_cast<u32>(static_cast<float>(sums[1])), memory, memory},
+          {O::V_MOV_B32, O::DS_WRITE_B32, O::DS_READ_B32, O::EXP, O::S_ENDPGM}};
+}
+
 // Covers only pixel 1 of a 2x1 target, so the rest of its quad runs as helper invocations, and
 // starts a GDS counter at 10 in dword 5.
 void CoverOnePixelOfQuad(GraphicsCase *test) {
@@ -51730,6 +52040,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsFrontFaceBits(true, true),
       GraphicsFlatInterpolatorExport(),
       GraphicsDsAddtidScratchExport(),
+      GraphicsDsAtomicsOnPrivateLds(),
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
@@ -58312,6 +58623,78 @@ void CheckPm4Flip() {
 // on the host, so every status field is zero once reprojection is initialized.
 // Vibration checks the handle, then the frequency only while a headset is
 // connected.
+// Programs that make no sense in their stage are refused, not turned into invalid SPIR-V.
+void CheckStageRestrictions() {
+  constexpr const char *name = "StageRestrictions";
+  const auto compile = [&](ShaderType stage, std::vector<u32> code) {
+    AppendEnd(&code);
+    const auto user_data = MakeSampledTextureData(Prospero::BufferFormat::k8_8_8_8UNorm);
+    std::vector<u32> memory(64);
+    ShaderVertexInputInfo vertex{};
+    ShaderPixelInputInfo pixel{};
+    pixel.input_num = 1;
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1;
+    ShaderRecompiler::CompileOptions options;
+    options.stage = stage;
+    options.user_data = user_data;
+    if (stage == ShaderType::Vertex) {
+      options.input_info.vertex = &vertex;
+    } else if (stage == ShaderType::Pixel) {
+      options.input_info.pixel = &pixel;
+    } else {
+      options.input_info.compute = &compute;
+    }
+    auto translated = ShaderRecompiler::TranslateProgram(code, options);
+    const auto plan = LoadedResourcePlan(name, translated.program);
+    ShaderRecompiler::IR::ResourceSnapshot resources;
+    ShaderRecompiler::IR::ResourceSpecialization specialization;
+    const ShaderRecompiler::IR::SrtRuntime runtime{
+        .user_data = options.user_data,
+        .userdata = &memory,
+        .read_specialization_memory = ReadTestMemory,
+    };
+    FakeGuestMemory fake(ReadTestMemory, runtime.userdata);
+    Require(name, "resource materialization",
+            ShaderRecompiler::IR::MaterializeResources(plan, runtime, resources, specialization),
+            "translated resources could not be materialized");
+    const auto result =
+        ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
+    ValidateSpirv(name, result.spirv);
+  };
+  const auto refused = [&](ShaderType stage, const std::vector<u32> &code) {
+    try {
+      const Common::RecoverableScope scope;
+      compile(stage, code);
+    } catch (const Common::RecoverableError &) {
+      return true;
+    }
+    return false;
+  };
+  const auto exports = [](u32 target) {
+    return std::vector<u32>{EncodeExp0(target, 0xf), EncodeExp1(0, 0, 0, 0)};
+  };
+  constexpr u32 Null = 9, Position = 12, Primitive = 20, Parameter = 32;
+  for (const auto target : {0u, Position, Primitive, Parameter}) {
+    Require(name, "compute export", refused(ShaderType::Compute, exports(target)),
+            "a compute shader exported");
+  }
+  for (const auto target : {Position, Primitive, Parameter}) {
+    Require(name, "pixel export", refused(ShaderType::Pixel, exports(target)),
+            "a pixel shader exported to a vertex target");
+  }
+  compile(ShaderType::Compute, exports(Null));
+  compile(ShaderType::Pixel, exports(0));
+  compile(ShaderType::Vertex, exports(Position));
+
+  // No neighbouring invocations to take a gradient from.
+  // Vertex user data starts at s8.
+  std::vector<u32> lod{EncodeMimg0(0x60, 0x3), EncodeMimg1(0, 20, 2, 4)};
+  lod.insert(lod.end(), {EncodeExp0(Position, 0xf), EncodeExp1(0, 1, 0, 1)});
+  compile(ShaderType::Vertex, lod);
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckHmd2() {
   constexpr const char *name = "Hmd2";
   Loader::SymbolDatabase hmd2;
@@ -60178,6 +60561,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ImageAtomicWrapSubAndFloatCompare());
     vulkan.CheckPackedImagesAndSkippedShaders();
+    vulkan.CheckBufferWritesUnderImages();
     vulkan.CheckFrameCapture();
     return 0;
   }
@@ -60331,6 +60715,7 @@ int main(int argc, char **argv) {
   CheckResourcePlanHandoff();
   CheckNativeImageDescriptorTypes();
   CheckClipControlDepthClipState();
+  CheckStageRestrictions();
   CheckReferenceClockScale();
   CheckErrorDialogLifecycle();
   CheckSigninDialogLifecycle();
@@ -60425,6 +60810,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckPackedImagesAndSkippedShaders();
+  vulkan.CheckBufferWritesUnderImages();
   vulkan.CheckFrameCapture();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();

@@ -184,6 +184,11 @@ private:
 	std::jthread m_thread;
 };
 
+// ArnaSX: one shader, texture or state this build does not support used to close the whole game.
+// Now only what uses it is missing from the picture. Logs that `what` was left out, once per
+// reason.
+void ReportSkipped(std::string_view what, std::string_view reason);
+
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 public:

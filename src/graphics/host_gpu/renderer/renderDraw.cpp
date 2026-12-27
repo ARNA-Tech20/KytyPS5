@@ -1360,6 +1360,16 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 }
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+	bool drawn = false;
+	return Attempt("Indexed draw", [&] { drawn = EmitDrawIndex(buffer, args); }) || drawn;
+}
+
+bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+	bool drawn = false;
+	return Attempt("Draw", [&] { drawn = EmitDrawAuto(buffer, args); }) || drawn;
+}
+
+bool RenderExecutor::EmitDrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -1453,7 +1463,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+bool RenderExecutor::EmitDrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);

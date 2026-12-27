@@ -488,6 +488,16 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				return Fail("typed export metadata index is out of range");
 			}
 			const auto& exp = program.export_info[index];
+			if (program.stage == ShaderType::Compute && exp.en != 0 &&
+			    exp.kind != ExportTargetKind::Null) {
+				return Fail("a compute shader has no export targets");
+			}
+			if (program.stage == ShaderType::Pixel && exp.en != 0 &&
+			    (exp.kind == ExportTargetKind::Position ||
+			     exp.kind == ExportTargetKind::Primitive ||
+			     exp.kind == ExportTargetKind::Parameter)) {
+				return Fail("a pixel shader can only export to color and depth targets");
+			}
 			if (exp.kind == ExportTargetKind::Position && exp.index != 0 && exp.en != 0 &&
 			    program.stage != ShaderType::Vertex && program.stage != ShaderType::Mesh &&
 			    program.stage != ShaderType::TessellationEvaluation) {

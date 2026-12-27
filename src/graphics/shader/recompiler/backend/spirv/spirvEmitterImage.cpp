@@ -895,6 +895,16 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                              Prospero::TextureNumericClass::Float, false, mem));
 		return;
 	}
+	if (op == IR::ValueOpcode::ImageQueryLod && state.program.stage != ShaderType::Pixel &&
+	    state.program.stage != ShaderType::Compute && state.program.stage != ShaderType::Mesh) {
+		// These stages have no neighbouring invocations to take a gradient from.
+		const auto zero   = ConstantU32(state, 0);
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, zero,
+		                          zero, zero, zero);
+		ctx.Define(inst, result);
+		return;
+	}
 	if (op == IR::ValueOpcode::ImageQueryLod) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
 		const auto sampler = LoadSamplerDescriptor(state, mem.sampler);

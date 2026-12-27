@@ -75,7 +75,19 @@ public:
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	// The bytes a GPU buffer write is about to change. A copy or fill writes its whole range, while
+	// a shader binding only bounds where the shader may write.
+	enum class BufferWrite { Range, Binding };
+	// Hands the images under a GPU buffer write over to the buffer: contents only the image holds
+	// move there first, and the next use of the image reads the buffer. Call before the write's
+	// buffers are obtained.
+	void InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferWrite write);
+	// Whether the range is part of an image whose other contents only the image holds. The CPU
+	// cannot write such a range without losing them.
+	[[nodiscard]] bool IsPartOfGpuImage(uint64_t address, uint64_t size);
+	// Gives the buffer the contents of GPU-written images that overlap the range but begin
+	// elsewhere. An image at the range's address is synchronized when the buffer is obtained.
+	void PublishOverlaps(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
@@ -242,6 +254,10 @@ private:
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
+	// Moves a GPU-written image's contents to the buffer cache, which then owns them. Returns
+	// false when the image cannot be downloaded. Caller holds m_lock.
+	bool               PublishImage(Image& image);
+	[[nodiscard]] bool HoldsOnlyCopy(const Image& image) const;
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,

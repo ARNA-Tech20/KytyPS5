@@ -70,7 +70,12 @@ public:
 		}
 		const uint32_t index = m_free_list.back();
 		m_free_list.pop_back();
-		new (&(*this)[index]) T(std::forward<Args>(args)...);
+		try {
+			new (&(*this)[index]) T(std::forward<Args>(args)...);
+		} catch (...) {
+			m_free_list.push_back(index);
+			throw;
+		}
 		m_stored[index] = 1;
 		return SlotId {index};
 	}

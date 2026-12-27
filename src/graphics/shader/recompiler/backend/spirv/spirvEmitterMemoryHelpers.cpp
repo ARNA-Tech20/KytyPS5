@@ -639,7 +639,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode) {
 }
 
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
-                             uint32_t scope) {
+                             uint32_t scope, bool private_lds) {
 	const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 	const auto old    = ctx.state.builder.AllocateId();
 	const bool wide   = inst.GetType() == IR::Type::U64;
@@ -651,12 +651,14 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 			// RDNA2 DS compares DATA and stores DATA2, opposite to BUFFER atomics.
 			std::swap(desired, comparator);
 		}
+		if (private_lds) return EmitPrivateAtomic(ctx.state, opcode, pointer, desired, comparator);
 		ctx.state.builder.AddFunction(
 		    spv::OpAtomicCompareExchange, type, old, pointer,
 		    ConstantU32(ctx.state, scope), ConstantU32(ctx.state, spv::MemorySemanticsMaskNone),
 		    ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), desired, comparator);
 	} else {
 		const auto value = ctx.Arg(inst, inst.NumArgs() - 2);
+		if (private_lds) return EmitPrivateAtomic(ctx.state, opcode, pointer, value);
 		ctx.state.builder.AddFunction(opcode, type, old, pointer,
 		                              ConstantU32(ctx.state, scope),
 		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), value);
@@ -664,7 +666,36 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	return old;
 }
 
+uint32_t EmitPrivateAtomic(EmitterState& state, spv::Op opcode, uint32_t pointer, uint32_t value,
+                           uint32_t comparator) {
+	const auto type = TypeU32(state);
+	const auto old  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, type, old, pointer);
+	const auto select = [&](spv::Op compare, uint32_t right) {
+		return EmitSelectValueU32(state, Binary(state, compare, TypeBool(state), old, right), old,
+		                          value);
+	};
+	uint32_t result = value;
+	switch (opcode) {
+		case spv::OpAtomicExchange: break;
+		case spv::OpAtomicCompareExchange: result = select(spv::OpINotEqual, comparator); break;
+		case spv::OpAtomicIAdd: result = Binary(state, spv::OpIAdd, type, old, value); break;
+		case spv::OpAtomicISub: result = Binary(state, spv::OpISub, type, old, value); break;
+		case spv::OpAtomicSMin: result = select(spv::OpSLessThan, value); break;
+		case spv::OpAtomicUMin: result = select(spv::OpULessThan, value); break;
+		case spv::OpAtomicSMax: result = select(spv::OpSGreaterThan, value); break;
+		case spv::OpAtomicUMax: result = select(spv::OpUGreaterThan, value); break;
+		case spv::OpAtomicAnd: result = Binary(state, spv::OpBitwiseAnd, type, old, value); break;
+		case spv::OpAtomicOr: result = Binary(state, spv::OpBitwiseOr, type, old, value); break;
+		case spv::OpAtomicXor: result = Binary(state, spv::OpBitwiseXor, type, old, value); break;
+		default: EXIT("Unsupported atomic %u on private LDS\n", static_cast<uint32_t>(opcode));
+	}
+	state.builder.AddFunction(spv::OpStore, pointer, result);
+	return old;
+}
+
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
+	if (IsPrivateLds(state, kind)) return;
 	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
 	const auto memory = [&] {
 		switch (kind) {

@@ -107,6 +107,11 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+// Whether a buffer read sees what a GPU-written image at its address holds.
+static bool ReadsTexels(const ShaderRecompiler::IR::BufferResource& resource) {
+	return resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
@@ -122,9 +127,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
-	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
-	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(address, size, resource.written,
+	                                                              ReadsTexels(resource), id);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -132,11 +136,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		EXIT("storage buffer offset adjustment is unsupported\n");
 	}
 	buffer_offset = static_cast<uint32_t>(adjustment);
-	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
-	if (resource.written) {
-		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
-	}
-	return result;
+	return {buffer->Handle(), aligned_offset, size + adjustment};
 }
 
 // Reserved and unsupported T# fields must be zero; perf_mod only scales sampler state and the
@@ -700,9 +700,17 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 
 void RenderExecutor::ResetBindings() {
 	for (const auto id: m_bound_images) {
-		m_context.GetTextureCache().m_slot_images[id].binding = {};
+		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id)) {
+			image->binding = {};
+		}
 	}
 	m_bound_images.clear();
+}
+
+void RenderExecutor::Abandon(std::string_view what, std::string_view reason) {
+	ReportSkipped(what, reason);
+	Common::LockGuard lock(m_context.GetMutex());
+	ResetBindings();
 }
 
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
@@ -848,9 +856,25 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				// in pieces, so they end at their last committed range.
 				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
 			}
-			source = {address, size, cache.FindBuffer(address, size)};
+			source = {address, size,
+			          ReadsTexels(metadata) && !metadata.written
+			              ? cache.FindTexelBuffer(address, size)
+			              : cache.FindBuffer(address, size)};
 		}
 		DescribeGeometryShaderBuffers(program, prepared.buffer_sources);
+	}
+}
+
+void RenderExecutor::InvalidateWrittenImages(std::span<PreparedBindings* const> stages) {
+	auto& cache = m_context.GetTextureCache();
+	for (const auto* stage: stages) {
+		for (const auto& resource: stage->runtime->module->info.info.buffers) {
+			if (!resource.written || resource.descriptor_index == UINT32_MAX) continue;
+			const auto& source = stage->buffer_sources[resource.descriptor_index];
+			if (source.address == 0 || source.size == 0) continue;
+			cache.InvalidateMemoryFromGPU(source.address, source.size,
+			                              TextureCache::BufferWrite::Binding);
+		}
 	}
 }
 
@@ -976,6 +1000,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	// Discovery can read back PS5 metadata and submit the scheduler. Reserve draw buffers only
 	// after image identities are final; attachment layout transitions follow buffer alias copies.
+	// Moving image contents to buffers can join buffers, so every stage does it first.
+	InvalidateWrittenImages(stages);
 	for (auto* stage: stages) {
 		RebindBuffers(*stage);
 	}

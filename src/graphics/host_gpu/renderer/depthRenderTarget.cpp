@@ -25,14 +25,12 @@
 namespace Libs::Graphics {
 
 [[noreturn]] static void DepthFatal(const char* format, ...) {
-	std::fputs("Depth target fatal: ", stderr);
-	va_list args;
+	std::array<char, 1024> text {};
+	va_list                args;
 	va_start(args, format);
-	std::vfprintf(stderr, format, args);
+	std::vsnprintf(text.data(), text.size(), format, args);
 	va_end(args);
-	std::fputc('\n', stderr);
-	std::fflush(stderr);
-	EXIT("unsupported render state; details were printed above\n");
+	EXIT("unsupported depth target: %s\n", text.data());
 }
 
 static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t op_value) {

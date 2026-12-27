@@ -1456,7 +1456,8 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-		const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
+		const auto old =
+		    EmitAtomicOperation(ctx, inst, pointer, scope, IsPrivateLds(ctx.state, mem.kind));
 		EmitAtomicMemoryBarrier(ctx.state, mem.kind);
 		return old;
 	});
@@ -1604,6 +1605,10 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                 Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0)),
 	                 bounds));
 	const auto atomic = EmitValueOrZeroIfCondition(state, condition, [&]() {
+		if (IsPrivateLds(state, mem.kind)) {
+			return EmitPrivateAtomic(state, append ? spv::OpAtomicIAdd : spv::OpAtomicISub,
+			                         EmitMemoryElementPointer(state, access, index), count);
+		}
 		const auto value = state.builder.AllocateId();
 		state.builder.AddFunction(append ? spv::OpAtomicIAdd : spv::OpAtomicISub, TypeU32(state),
 		                          value, EmitMemoryElementPointer(state, access, index),

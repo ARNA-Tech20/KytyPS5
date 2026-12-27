@@ -32,7 +32,7 @@ namespace ImageViewOps {
 }
 
 [[noreturn]] inline void UnsupportedColorView(const char* usage, vk::Format image_format,
-                                              vk::Format view_format, uint32_t swizzle) noexcept {
+                                              vk::Format view_format, uint32_t swizzle) {
 	EXIT("unsupported %s color image view: image_format=%d view_format=%d swizzle=0x%03x\n", usage,
 	     static_cast<int>(image_format), static_cast<int>(view_format), swizzle);
 }
@@ -56,8 +56,8 @@ namespace ImageViewOps {
 	       ImageViewOps::FormatsCompatible(image_format, view_format);
 }
 
-[[nodiscard]] inline uint32_t
-SelectSampledColorView(vk::Format image_format, vk::Format view_format, uint32_t swizzle) noexcept {
+[[nodiscard]] inline uint32_t SelectSampledColorView(vk::Format image_format,
+                                                     vk::Format view_format, uint32_t swizzle) {
 	if (IsSupportedSampledColorView(image_format, view_format, swizzle)) {
 		return swizzle;
 	}
@@ -90,7 +90,7 @@ IsSupportedSampledDepthResource(const ShaderRecompiler::IR::ImageResource& resou
 }
 
 inline void ValidateStorageColorView(vk::Format image_format, vk::Format view_format,
-                                     uint32_t swizzle) noexcept {
+                                     uint32_t swizzle) {
 	if (!ImageViewOps::FormatsCompatible(image_format, view_format) ||
 	    !IsValidImageSwizzle(swizzle)) {
 		UnsupportedColorView("storage", image_format, view_format, swizzle);
@@ -118,8 +118,7 @@ IsSupportedStorageImageResource(const ShaderRecompiler::IR::ImageResource& resou
 	       !resource.depth_compare;
 }
 
-inline void
-ValidateStorageImageResource(const ShaderRecompiler::IR::ImageResource& resource) noexcept {
+inline void ValidateStorageImageResource(const ShaderRecompiler::IR::ImageResource& resource) {
 	if (!IsSupportedStorageImageResource(resource)) {
 		EXIT("unsupported storage color image resource: class=%u numeric=%u dimension=%u mip=%u "
 		     "read=%d written=%d atomic=%d depth_compare=%d\n",

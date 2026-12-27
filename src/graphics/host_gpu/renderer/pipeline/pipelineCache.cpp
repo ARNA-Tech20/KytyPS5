@@ -409,9 +409,7 @@ bool PipelineCache::Program::HasFailed() const {
 	});
 }
 
-// ArnaSX: one shader or pipeline state this build does not support used to close the whole game.
-// Now only what uses it is missing from the picture. Every reason is reported once.
-static void ReportSkipped(std::string_view what, std::string_view reason) {
+void ReportSkipped(std::string_view what, std::string_view reason) {
 	static std::mutex                   seen_mutex;
 	static std::unordered_set<uint64_t> seen;
 	const auto                          line = fmt::format("{} skipped: {}", what, reason);
@@ -422,7 +420,7 @@ static void ReportSkipped(std::string_view what, std::string_view reason) {
 		return;
 	}
 	if (seen.size() > MaxReports) {
-		Log::WriteToConsoleAndLog("Skipped shaders: too many kinds, the rest are not listed.\n");
+		Log::WriteToConsoleAndLog("Skipped work: too many kinds, the rest are not listed.\n");
 		return;
 	}
 	if (seen.size() == 1) {

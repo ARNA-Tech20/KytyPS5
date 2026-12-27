@@ -147,6 +147,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::Finish() {
+	const Common::FatalScope fatal;
 	CheckActive();
 	if (!m_command.IsInvalid()) {
 		Submit();
@@ -157,6 +158,7 @@ void CommandScheduler::Finish() {
 }
 
 void CommandScheduler::Wait(uint64_t tick) {
+	const Common::FatalScope fatal;
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
@@ -269,6 +271,7 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
+	const Common::FatalScope fatal;
 	auto* previous                = g_deferred_callback_scheduler;
 	g_deferred_callback_scheduler = this;
 	operation();
@@ -293,6 +296,7 @@ CommandBuffer& CommandScheduler::Current() {
 }
 
 CommandBuffer& CommandScheduler::BeginCommand() {
+	const Common::FatalScope fatal;
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
@@ -301,6 +305,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const Common::FatalScope fatal;
 	EXIT_IF(m_command.IsInvalid());
 
 	m_command.End();

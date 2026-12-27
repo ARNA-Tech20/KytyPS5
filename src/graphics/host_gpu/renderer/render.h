@@ -12,6 +12,8 @@
 
 #include <array>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -149,6 +151,8 @@ public:
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
+	// Gives the buffers the shaders write the current contents of the images they overlap.
+	void InvalidateWrittenImages(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings);
 	void                           RebindImages(PreparedBindings& bindings);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
@@ -161,6 +165,18 @@ private:
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
+
+	// ArnaSX: does one draw or dispatch, or leaves it out with a line in the log when it needs
+	// something this build does not support. True when it was left out.
+	template <typename Work>
+	bool Attempt(std::string_view what, Work&& work);
+	void Abandon(std::string_view what, std::string_view reason);
+	bool EmitDrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
+	bool EmitDrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
+	void EmitDispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
+	                        uint32_t thread_group_z, uint32_t mode, bool async_compute);
+	void EmitDispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+	                          bool async_compute);
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
@@ -238,6 +254,18 @@ private:
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,
                                             ShaderBufferResource& descriptor,
                                             uint32_t& packed_clear, uint64_t& size);
+
+template <typename Work>
+bool RenderExecutor::Attempt(std::string_view what, Work&& work) {
+	try {
+		const Common::RecoverableScope recoverable;
+		std::forward<Work>(work)();
+		return false;
+	} catch (const Common::RecoverableError& error) {
+		Abandon(what, error.what());
+	}
+	return true;
+}
 
 } // namespace Libs::Graphics
 

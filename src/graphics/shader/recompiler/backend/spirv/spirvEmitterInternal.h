@@ -479,9 +479,19 @@ uint32_t EncodePackedColorComponent(EmitterState& state, const Format::BufferFor
 spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode);
 
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
-                             uint32_t scope);
+                             uint32_t scope, bool private_lds = false);
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+
+// LDS outside a workgroup is private to the invocation, where SPIR-V has no atomics.
+[[nodiscard]] inline bool IsPrivateLds(const EmitterState& state, IR::ResourceKind kind) {
+	return kind == IR::ResourceKind::Lds && state.lds_storage_class != spv::StorageClassWorkgroup &&
+	       state.lds_storage_class != spv::StorageClassStorageBuffer;
+}
+
+// Applies an atomic opcode with a plain load and store. Returns the old value.
+uint32_t EmitPrivateAtomic(EmitterState& state, spv::Op opcode, uint32_t pointer, uint32_t value,
+                           uint32_t comparator = 0);
 
 // The values INC and DEC atomics leave in memory: they wrap at `limit`.
 uint32_t AtomicIncrement(EmitterState& state, uint32_t old, uint32_t limit);
@@ -634,6 +644,12 @@ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&
 
 template <typename Fn>
 uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind kind, Fn&& desired) {
+	if (IsPrivateLds(state, kind)) {
+		const auto old = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), old, pointer);
+		state.builder.AddFunction(spv::OpStore, pointer, desired(old));
+		return old;
+	}
 	const auto scope     = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
 	const auto preheader = state.builder.AllocateId();
 	const auto header    = state.builder.AllocateId();
