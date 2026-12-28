@@ -13862,7 +13862,7 @@ public:
         constexpr u32 threads = 256;
         std::fill_n(words(counter), 16u + threads, 0xffffffffu);
         words(counter)[0] = run * 1000u;
-        if (round == 1) buffers.ObtainBuffer(counter, 0x1000, false);
+        if (round == 1) (void)buffers.ObtainBuffer(counter, 0x1000, false);
         set_address(counter);
         dispatch(tickets, 64, threads / 64u);
         buffers.ReadMemory(counter, (16u + threads) * sizeof(u32));
@@ -31885,7 +31885,9 @@ TestCase VectorAddcWritesPerLaneCarryOut() {
                   O::S_ENDPGM};
   test.decoded_counts = {
       {"V_ADDC_U32 v2, vcc_lo, 0, v26.sdwa(sel=4,sext=1), vcc_lo", 1}};
-  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 2}};
+  // The number of ULessThan32 depends on the host: subgroups of 32 need one more for the lanes of
+  // the unfinished wave.
+  test.ir_counts = {{" = BitFieldSExtract ", 1}};
   test.required_spirv = {"OpBitFieldSExtract"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
