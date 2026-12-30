@@ -125,6 +125,86 @@ bool TestCloseAndReset(Param& param) {
 }
 } // namespace
 
+struct MsgText {
+	int32_t     type = 0;
+	uint32_t    pad0 = 0;
+	const char* msg  = nullptr;
+	uint8_t     reserved[64] {};
+};
+
+struct MsgParam {
+	uint8_t  base[48] {};
+	uint64_t size           = 136;
+	int32_t  mode           = 0;
+	uint32_t pad0           = 0;
+	void*    user_msg_param = nullptr;
+	void*    prog_bar_param = nullptr;
+	void*    sys_msg_param  = nullptr;
+	int32_t  user_id        = 0;
+	uint8_t  reserved[40] {};
+	uint32_t pad1 = 0;
+};
+
+static_assert(sizeof(MsgParam) == 136);
+
+// A question is answered at once; "please wait" and a progress bar stay until
+// the game closes them.
+bool TestMessages() {
+	namespace Msg = Libs::Dialog::MsgDialog;
+
+	bool    passed = CheckStatus(Msg::MsgDialogInitialize(), 0, "message Initialize");
+	MsgText text;
+	text.msg       = "Load the saved data?\nIt was made by an older version.";
+	int32_t number = 4;
+	struct {
+		int32_t mode;
+		int32_t type;
+		bool    waits;
+	} const cases[] = {{1, 0, false}, {1, 1, false}, {1, 5, true}, {1, 6, true},
+	                   {1, 9, false}, {2, 0, true},  {2, 1, true}, {3, 4, false}};
+	for (const auto& c: cases) {
+		MsgParam param;
+		param.mode = c.mode;
+		text.type  = c.type;
+		(c.mode == 1   ? param.user_msg_param
+		 : c.mode == 2 ? param.prog_bar_param
+		               : param.sys_msg_param) =
+		    c.mode == 3 ? static_cast<void*>(&number) : static_cast<void*>(&text);
+		passed = CheckStatus(Msg::MsgDialogOpen(&param), 0, "message Open") && passed;
+		for (int poll = 0; poll < 3; ++poll) {
+			passed =
+			    CheckStatus(Msg::MsgDialogUpdateStatus(), c.waits ? 2 : 3, "message") && passed;
+			passed =
+			    CheckStatus(Msg::MsgDialogGetStatus(), c.waits ? 2 : 3, "message peek") && passed;
+		}
+		if (c.mode == 2) {
+			Msg::MsgDialogProgressBarSetMsg(0, "Copying");
+			Msg::MsgDialogProgressBarSetValue(0, 50);
+			Msg::MsgDialogProgressBarInc(0, 10);
+		}
+		passed = CheckStatus(Msg::MsgDialogClose(), 0, "message Close") && passed;
+		passed = CheckStatus(Msg::MsgDialogUpdateStatus(), 3, "closed message") && passed;
+		int32_t result[11] = {-1, -1, -1};
+		Msg::MsgDialogGetResult(result);
+		passed = CheckStatus(result[0], c.mode, "result mode") && passed;
+		passed = CheckStatus(result[1], 0, "result") && passed;
+		passed = CheckStatus(result[2], 1, "result button") && passed;
+	}
+	// A null text or a null part is not read.
+	MsgParam empty;
+	for (empty.mode = 0; empty.mode <= 4; ++empty.mode) {
+		passed = CheckStatus(Msg::MsgDialogOpen(&empty), 0, "empty message") && passed;
+		passed = CheckStatus(Msg::MsgDialogUpdateStatus(), 3, "empty message status") && passed;
+	}
+	text.msg             = nullptr;
+	empty.mode           = 1;
+	empty.user_msg_param = &text;
+	passed = CheckStatus(Msg::MsgDialogOpen(&empty), 0, "message without text") && passed;
+	Msg::MsgDialogProgressBarSetMsg(0, nullptr);
+	Msg::MsgDialogTerminate();
+	return CheckStatus(Msg::MsgDialogUpdateStatus(), 0, "terminated message") && passed;
+}
+
 int main(int argc, char** argv) {
 	const bool consistency_only = argc == 2 && std::strcmp(argv[1], "--consistency-only") == 0;
 	if (argc != 1 && !consistency_only) {
@@ -159,6 +239,7 @@ int main(int argc, char** argv) {
 	if (!consistency_only) {
 		passed = TestRunningThenFinished(param) && passed;
 		passed = TestCloseAndReset(param) && passed;
+		passed = TestMessages() && passed;
 	}
 	Save::SaveDataDialogTerminate();
 	passed = CheckLatestStatus("terminated") && passed;

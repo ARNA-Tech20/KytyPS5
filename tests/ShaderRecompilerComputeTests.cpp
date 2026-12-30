@@ -13706,6 +13706,319 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Blocks a shader stores through a raw image reach the compressed texture
+  // sampled next, frame after frame, also where the driver refuses storage
+  // usage for compressed images. This is how runtime virtual textures and
+  // reflection probes are filled.
+  void CheckBlockWrites() {
+    using F = Prospero::BufferFormat;
+    using Tile = Prospero::TileMode;
+    using BindingType = TextureCache::BindingType;
+    constexpr const char *name = "BlockWrites";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t size = 0x2000000;
+    constexpr u32 blocks =
+        16; // On each side; one thread of the reader for each block.
+    std::vector<u32> store{EncodeVop1(0x01, 20, 8), EncodeVop1(0x01, 21, 9)};
+    for (u32 i = 0; i < 4; ++i)
+      store.push_back(EncodeVop1(0x01, 1 + i, 10 + i));
+    store.insert(store.end(), {EncodeMimg0(0x08, 0xf), EncodeMimg1(1, 20)});
+    AppendEnd(&store);
+    // index = group * 64 + thread, texel = (index % 16 * 4 + 1, index / 16 * 4
+    // + 2)
+    std::vector<u32> load{EncodeSop2(0x1e, 16, 16, InlineU32(6)),
+                          EncodeVop2(0x25, 5, 16, 0),
+                          EncodeVop2(0x1b, 20, InlineU32(15), 5),
+                          EncodeVop2(0x1a, 20, InlineU32(2), 20),
+                          EncodeVop2(0x25, 20, InlineU32(1), 20),
+                          EncodeVop2(0x16, 21, InlineU32(4), 5),
+                          EncodeVop2(0x1a, 21, InlineU32(2), 21),
+                          EncodeVop2(0x25, 21, InlineU32(2), 21),
+                          EncodeVop2(0x1a, 6, InlineU32(4), 5),
+                          EncodeMimg0(0x00, 0xf),
+                          EncodeMimg1(1, 20),
+                          EncodeMubuf0(0x1e),
+                          EncodeMubuf1(1, 3, 6)};
+    AppendEnd(&load);
+    for (const auto *code : {&store, &load})
+      ShaderMapUserData(
+          reinterpret_cast<uint64_t>(code->data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    struct Format {
+      F guest;
+      vk::Format host;
+      u32 bytes;
+    };
+    constexpr std::array formats{
+        Format{F::kBc1UNorm, vk::Format::eBc1RgbaUnormBlock, 8},
+        Format{F::kBc3UNorm, vk::Format::eBc3UnormBlock, 16},
+        Format{F::kBc5UNorm, vk::Format::eBc5UnormBlock, 16},
+        Format{F::kBc6UFloat, vk::Format::eBc6HUfloatBlock, 16},
+        Format{F::kBc7UNorm, vk::Format::eBc7UnormBlock, 16}};
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                0x10000, 0, &physical) == 0,
+            "block write allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10,
+                                                     physical, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "block write mapping failed");
+    auto *memory = static_cast<uint8_t *>(mapped);
+    std::memset(memory, 0, size);
+    u32 cases = 0;
+    for (const bool refused : {false, true}) {
+      m_runtime_context.no_block_storage = refused;
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.GetGpu().SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        context.MapMemory(base, size);
+        auto &shaders = processor.GetShCtx();
+        auto &cache = context.GetTextureCache();
+        uint64_t next = base;
+        const auto allocate = [&](uint64_t bytes) {
+          const auto result = next;
+          next += (bytes + 0xffffu) & ~uint64_t{0xffffu};
+          Require(name, "memory", next <= base + size,
+                  "the block write memory is too small");
+          return result;
+        };
+        const auto set_texture = [&](uint64_t address, F format, u32 side,
+                                     Tile tile) {
+          const std::array<u32, 8> sharp{
+              static_cast<u32>(address >> 8u),
+              static_cast<u32>(address >> 40u) |
+                  (static_cast<u32>(format) << 20u) |
+                  (((side - 1u) & 3u) << 30u),
+              ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+              DstSel(4, 5, 6, 7) | (static_cast<u32>(tile) << 20u) |
+                  (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+              0,
+              0x00700000u,
+              0,
+              0};
+          for (u32 i = 0; i < 8; ++i)
+            shaders.SetCsUserSgpr(i, sharp[i]);
+        };
+        const auto dispatch = [&](const std::vector<u32> &code, u32 threads,
+                                  u32 groups) {
+          shaders.SetCsShader(
+              {.data_addr = reinterpret_cast<uint64_t>(code.data()),
+               .num_thread_x = threads,
+               .num_thread_y = 1,
+               .num_thread_z = 1,
+               .wave_size = 64,
+               .user_sgpr = 16,
+               .tgid_x_en = true});
+          processor.DispatchDirect(groups, 1, 1, 0x41u);
+        };
+        const auto output = allocate(blocks * blocks * 16u);
+        const auto read = [&](uint64_t address, F format, Tile tile) {
+          set_texture(address, format, blocks * 4u, tile);
+          ShaderBufferResource buffer{};
+          buffer.UpdateAddress48(output);
+          buffer.fields[2] = blocks * blocks * 16u;
+          buffer.fields[3] =
+              DstSel(4, 5, 6, 7) | (static_cast<u32>(F::k32UInt) << 12u);
+          for (u32 i = 0; i < 4; ++i)
+            shaders.SetCsUserSgpr(12 + i, buffer.fields[i]);
+          dispatch(load, 64, blocks * blocks / 64u);
+          std::vector<u32> result(blocks * blocks * 4u);
+          context.GetBufferCache().ReadMemory(output,
+                                              result.size() * sizeof(u32));
+          Require(name, "readback",
+                  LibKernel::Memory::TryReadBacking(
+                      output, result.data(), result.size() * sizeof(u32)),
+                  "the output escaped its mapping");
+          return result;
+        };
+        u32 random = 0x2545f491u;
+        const auto draw = [&] {
+          random ^= random << 13u;
+          random ^= random >> 17u;
+          random ^= random << 5u;
+          return random;
+        };
+        for (const auto &format : formats) {
+          for (const auto tile :
+               {Tile::kLinear, Tile::kStandard4KB, Tile::kStandard64KB}) {
+            // Sampled before the first store, or only after it.
+            for (const bool sampled_first : {false, true}) {
+              const auto texture = allocate(0x10000);
+              std::vector<std::array<u32, 4>> wanted(blocks * blocks);
+              const auto verify = [&](const char *what) {
+                // The same blocks written by the CPU into a linear texture
+                // nothing else uses.
+                const auto reference = allocate(0x10000);
+                for (u32 i = 0; i < wanted.size(); ++i) {
+                  std::memcpy(reinterpret_cast<uint8_t *>(reference) +
+                                  i / blocks * 256u + i % blocks * format.bytes,
+                              wanted[i].data(), format.bytes);
+                }
+                const auto expected =
+                    read(reference, format.guest, Tile::kLinear);
+                const auto found = read(texture, format.guest, tile);
+                u32 wrong = 0;
+                for (u32 i = 0; i < wanted.size(); ++i)
+                  wrong += !std::equal(&found[i * 4], &found[i * 4] + 4,
+                                       &expected[i * 4]);
+                Require(name, what, wrong == 0,
+                        fmt::format("{} of {} blocks of format {} tile {} are "
+                                    "wrong (storage {}, "
+                                    "sampled first {})",
+                                    wrong, wanted.size(),
+                                    static_cast<u32>(format.guest),
+                                    static_cast<u32>(tile),
+                                    refused ? "refused" : "allowed",
+                                    sampled_first));
+                ++cases;
+              };
+              if (sampled_first)
+                verify("before the first store");
+              for (u32 frame = 0; frame < 4; ++frame) {
+                for (u32 page = 0; page < 3; ++page) {
+                  const u32 x = draw() % blocks, y = draw() % blocks;
+                  auto &block = wanted[y * blocks + x];
+                  for (u32 i = 0; i < format.bytes / 4u; ++i)
+                    block[i] = draw();
+                  // A BC6H block in one of its valid modes, and a BC7 block in
+                  // mode 6.
+                  if (format.guest == F::kBc6UFloat)
+                    block[0] = (block[0] & ~0x1fu) | 0x03u;
+                  if (format.guest == F::kBc7UNorm)
+                    block[0] = (block[0] & ~0x7fu) | 0x40u;
+                  set_texture(texture,
+                              format.bytes == 8u ? F::k32_32UInt
+                                                 : F::k32_32_32_32UInt,
+                              blocks, tile);
+                  shaders.SetCsUserSgpr(8, x);
+                  shaders.SetCsUserSgpr(9, y);
+                  for (u32 i = 0; i < 4; ++i)
+                    shaders.SetCsUserSgpr(10 + i, block[i]);
+                  dispatch(store, 1, 1);
+                }
+                verify("after stores");
+              }
+            }
+          }
+        }
+        // Whole mip chains and arrays, on the cache itself.
+        for (const u32 levels : {1u, 4u}) {
+          for (const u32 layers : {1u, 3u}) {
+            for (const auto tile : {Tile::kStandard4KB, Tile::kStandard64KB}) {
+              if (!refused)
+                continue; // Clears stand in for stores; no compressed image
+                          // takes one.
+              auto compressed = MakeLinearDesc(
+                  0, 0, vk::Format::eBc7UnormBlock, F::kBc7UNorm,
+                  Prospero::ImageType::kColor2D, {128, 128, 1}, layers, 16, 1);
+              auto raw = MakeLinearDesc(
+                  0, 0, vk::Format::eR32G32B32A32Uint, F::k32_32_32_32UInt,
+                  Prospero::ImageType::kColor2D, {32, 32, 1}, layers, 16, 1);
+              for (auto *desc : {&compressed, &raw}) {
+                desc->info.resources.levels = desc->view_info.level_count =
+                    levels;
+                desc->info.tile_mode = tile;
+                desc->info.data = {};
+                desc->info.UpdateSize();
+              }
+              Require(name, "same memory",
+                      compressed.info.data.size == raw.info.data.size,
+                      "the raw image does not cover the compressed one");
+              compressed.info.data.address = raw.info.data.address =
+                  allocate(raw.info.data.size);
+              raw.type = BindingType::Storage;
+              raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+              std::vector<u32> wanted(levels * layers);
+              for (u32 round = 0; round < 6; ++round) {
+                if (round != 0) {
+                  const u32 level = draw() % levels, layer = draw() % layers;
+                  auto view = raw;
+                  const auto image = cache.FindImage(view);
+                  (void)cache.FindTexture(image, view);
+                  Require(
+                      name, "raw image",
+                      static_cast<bool>(cache.GetImage(image).backing.usage &
+                                        vk::ImageUsageFlagBits::eStorage),
+                      "a store would go to an image without storage usage");
+                  wanted[layer * levels + level] = draw();
+                  vk::ClearValue clear{};
+                  clear.color.uint32.fill(wanted[layer * levels + level]);
+                  TextureCacheTestAccess::ClearImage(
+                      cache, context.GetCommandScheduler().Current(), image,
+                      {vk::ImageAspectFlagBits::eColor, level, 1, layer, 1},
+                      clear);
+                }
+                auto view = compressed;
+                const auto image = cache.FindImage(view);
+                (void)cache.FindTexture(image, view);
+                std::vector<vk::BufferImageCopy> copies;
+                std::vector<u32> expected;
+                for (u32 layer = 0; layer < layers; ++layer) {
+                  for (u32 level = 0; level < levels; ++level) {
+                    const u32 side = 128u >> level;
+                    vk::BufferImageCopy copy{};
+                    copy.bufferOffset = expected.size() * sizeof(u32);
+                    copy.imageSubresource = {vk::ImageAspectFlagBits::eColor,
+                                             level, layer, 1};
+                    copy.imageExtent = vk::Extent3D{side, side, 1};
+                    copies.push_back(copy);
+                    expected.insert(expected.end(),
+                                    side / 4u * (side / 4u) * 4u,
+                                    wanted[layer * levels + level]);
+                  }
+                }
+                auto buffer =
+                    CreateHostBuffer(name, expected.size() * sizeof(u32),
+                                     vk::BufferUsageFlagBits::eTransferDst,
+                                     std::vector<u32>(expected.size()));
+                cache.GetImage(image).Download(copies, buffer.buffer, 0,
+                                               buffer.size);
+                vk::MemoryBarrier host_read{};
+                host_read.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+                host_read.dstAccessMask = vk::AccessFlagBits::eHostRead;
+                context.GetCommandScheduler()
+                    .Current()
+                    .Handle()
+                    .pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                     vk::PipelineStageFlagBits::eHost, {}, 1,
+                                     &host_read, 0, nullptr, 0, nullptr);
+                context.GetCommandScheduler().Finish();
+                Require(
+                    name, "levels and layers",
+                    ReadBuffer(name, buffer, expected.size()) == expected,
+                    fmt::format(
+                        "round {} of {} levels, {} layers, tile {} lost blocks",
+                        round, levels, layers, static_cast<u32>(tile)));
+                DestroyBuffer(&buffer);
+                ++cases;
+              }
+            }
+          }
+        }
+        context.UnmapMemory(base, size);
+        context.GetCommandScheduler().Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      std::memset(memory, 0, size);
+    }
+    m_runtime_context.no_block_storage = false;
+    Require(name, "release",
+            LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical,
+                                                                size) == 0,
+            "block write release failed");
+    std::printf("[gpu]     %-32s ok (%u cases)\n", name, cases);
+  }
+
   // A GPU buffer write into an image's memory changes the texels it covers and no others, wherever
   // the write begins and whether memory or only the image holds the contents.
   // FLAT and GLOBAL atomics: what each returns and leaves in memory, on pages no shader wrote to
@@ -60991,6 +61304,7 @@ int main(int argc, char **argv) {
     CheckPm4UnsupportedCommands(vulkan.RuntimeRenderer());
     if (std::getenv("KT_TILER")) { vulkan.CheckGpuTilerCpuParity(); return 0; }
     vulkan.CheckPackedImagesAndSkippedShaders();
+    vulkan.CheckBlockWrites();
     vulkan.CheckBufferWritesUnderImages();
     vulkan.CheckFrameCapture();
     return 0;
@@ -61241,6 +61555,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckPackedImagesAndSkippedShaders();
+  vulkan.CheckBlockWrites();
   vulkan.CheckBufferWritesUnderImages();
   vulkan.CheckFrameCapture();
   vulkan.CheckBdaPageTableUploads();

@@ -814,6 +814,28 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
+	// ArnaSX: some drivers refuse storage usage for block-compressed images, and none render to
+	// them. The guest writes the blocks through a raw image then, which takes over the contents;
+	// the next compressed view takes them back.
+	const bool unwritable = !requested.IsBlock() && cached.info.IsBlock() &&
+	                        ((binding == BindingType::Storage &&
+	                          !(cached.backing.usage & vk::ImageUsageFlagBits::eStorage)) ||
+	                         (binding == BindingType::RenderTarget &&
+	                          !(cached.backing.usage & vk::ImageUsageFlagBits::eColorAttachment)));
+	if (unwritable && requested.bytes_per_block == cached.info.bytes_per_block &&
+	    requested.tile_mode == cached.info.tile_mode && requested.samples == 1 &&
+	    cached.info.samples == 1) {
+		if (requested.data == cached.info.data && requested.type == cached.info.type &&
+		    requested.resources == cached.info.resources &&
+		    requested.BlockExtent() == cached.info.BlockExtent()) {
+			return {ExpandImage(requested, cached_id)};
+		}
+		if (BcAlias::Matches(requested, cached.info)) {
+			RefreshCopySource(cached_id);
+			BcAlias::Resolve(*this, cached_id, merged_id);
+			return {merged_id};
+		}
+	}
 	const bool safe_to_delete = m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval &&
 	                            cached.heap_refs.load(std::memory_order_relaxed) == 0u;
 

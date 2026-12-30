@@ -305,6 +305,12 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		     image.layers);
 	}
 
+	// ArnaSX: a write through such a view is lost without a trace. Leave out the draw and say so.
+	if (is_storage && info.IsBlock() && !(image.usage & vk::ImageUsageFlagBits::eStorage)) {
+		EXIT("block-compressed image cannot be written: image_format=%d view_format=%d\n",
+		     static_cast<int>(image.format), static_cast<int>(normalized.format));
+	}
+
 	vk::ImageViewUsageCreateInfo usage {};
 	usage.usage = is_storage ? vk::ImageUsageFlagBits::eStorage
 	                         : image.usage & ~vk::ImageUsageFlagBits::eStorage;

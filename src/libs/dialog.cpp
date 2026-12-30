@@ -9,7 +9,10 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <fmt/format.h>
 #include <mutex>
+#include <set>
+#include <string>
 
 // NOLINTNEXTLINE(modernize-concat-nested-namespaces)
 namespace Libs::Dialog {
@@ -46,6 +49,47 @@ void SetDialogStatus(DialogState& dialog, int status, std::unique_lock<std::mute
 	lock.unlock();
 	if (callback != nullptr) {
 		callback();
+	}
+}
+
+// Start of the user message and the progress bar parameters
+struct MessageText {
+	int32_t     type;
+	int32_t     message_type;
+	const char* msg;
+};
+
+// ArnaSX: these messages are answered without being drawn. What the game said goes to the log, once
+// per text, or nobody would know that it said anything.
+void LogMessage(const char* what, const char* msg) {
+	constexpr size_t MAX_LENGTH = 400;
+
+	static std::mutex            mutex;
+	static std::set<std::string> known;
+
+	if (msg == nullptr) {
+		return;
+	}
+	std::string text(msg, strnlen(msg, MAX_LENGTH));
+	for (auto& c: text) {
+		if (static_cast<unsigned char>(c) < 0x20u) {
+			c = ' ';
+		}
+	}
+	const auto line = fmt::format("The game shows a {}: {}\n", what, text);
+	{
+		std::scoped_lock lock(mutex);
+		if (known.size() >= 100 || !known.insert(line).second) {
+			return;
+		}
+	}
+	Log::WriteToConsoleAndLog(line);
+}
+
+void LogMessage(const char* what, const void* number) {
+	if (number != nullptr) {
+		const auto text = std::to_string(*static_cast<const int32_t*>(number));
+		LogMessage(what, ("number " + text).c_str());
 	}
 }
 
@@ -396,6 +440,10 @@ constexpr int SAVE_STATUS_FINISHED    = 3;
 constexpr int SAVE_RESULT_OK          = 0;
 constexpr int SAVE_BUTTON_ID_OK       = 1;
 
+constexpr int SAVE_MODE_USER_MESSAGE   = 2;
+constexpr int SAVE_MODE_SYSTEM_MESSAGE = 3;
+constexpr int SAVE_MODE_ERROR_CODE     = 4;
+
 struct SaveDataDialogParam {
 	uint8_t  base_param[48];
 	int32_t  size;
@@ -515,6 +563,15 @@ int KYTY_SYSV_ABI SaveDataDialogOpen(const void* param) {
 		     reinterpret_cast<uint64_t>(p->prog_bar_param),
 		     reinterpret_cast<uint64_t>(p->user_data));
 
+		if (p->mode == SAVE_MODE_USER_MESSAGE && p->user_msg_param != nullptr) {
+			LogMessage("message about saved data, answered with OK/Yes",
+			           static_cast<const MessageText*>(p->user_msg_param)->msg);
+		} else if (p->mode == SAVE_MODE_SYSTEM_MESSAGE) {
+			LogMessage("system message about saved data, answered with OK", p->sys_msg_param);
+		} else if (p->mode == SAVE_MODE_ERROR_CODE) {
+			LogMessage("saved data error, answered with OK", p->error_code_param);
+		}
+
 		const auto* items = static_cast<const SaveDataDialogItems*>(p->items);
 		if (items != nullptr && items->dir_names != nullptr) {
 			for (uint32_t i = 0; i < items->dir_names_num; i++) {
@@ -590,9 +647,17 @@ LIB_NAME("MsgDialog.native", "MsgDialog");
 
 constexpr int STATUS_NONE        = 0;
 constexpr int STATUS_INITIALIZED = 1;
+constexpr int STATUS_RUNNING     = 2;
 constexpr int STATUS_FINISHED    = 3;
 constexpr int RESULT_OK          = 0;
 constexpr int BUTTON_ID_OK       = 1;
+
+constexpr int MODE_USER_MESSAGE   = 1;
+constexpr int MODE_PROGRESS_BAR   = 2;
+constexpr int MODE_SYSTEM_MESSAGE = 3;
+
+constexpr int BUTTON_TYPE_WAIT        = 5;
+constexpr int BUTTON_TYPE_WAIT_CANCEL = 6;
 
 struct MsgDialogParam {
 	uint8_t  base_param[48];
@@ -614,8 +679,8 @@ struct MsgDialogResult {
 	uint8_t reserved[32];
 };
 
-static int g_status = STATUS_NONE;
-static int g_mode   = 0;
+static std::atomic<int> g_status = STATUS_NONE;
+static std::atomic<int> g_mode   = 0;
 
 int KYTY_SYSV_ABI MsgDialogInitialize() {
 	PRINT_NAME();
@@ -629,7 +694,8 @@ int KYTY_SYSV_ABI MsgDialogInitialize() {
 int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 	PRINT_NAME();
 
-	const auto* p = static_cast<const MsgDialogParam*>(param);
+	int         status = STATUS_FINISHED;
+	const auto* p      = static_cast<const MsgDialogParam*>(param);
 	if (p != nullptr) {
 		g_mode = p->mode;
 		LOGF("\t size           = 0x%016" PRIx64 "\n"
@@ -641,9 +707,24 @@ int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 		     p->size, p->mode, reinterpret_cast<uint64_t>(p->user_msg_param),
 		     reinterpret_cast<uint64_t>(p->prog_bar_param),
 		     reinterpret_cast<uint64_t>(p->sys_msg_param), p->user_id);
+
+		if (p->mode == MODE_USER_MESSAGE && p->user_msg_param != nullptr) {
+			// "Please wait" has no answer: the game closes it when its work is done.
+			const auto* text = static_cast<const MessageText*>(p->user_msg_param);
+			const bool  wait =
+			    text->type == BUTTON_TYPE_WAIT || text->type == BUTTON_TYPE_WAIT_CANCEL;
+			LogMessage(wait ? "message without an answer" : "message, answered with OK/Yes",
+			           text->msg);
+			status = wait ? STATUS_RUNNING : STATUS_FINISHED;
+		} else if (p->mode == MODE_PROGRESS_BAR && p->prog_bar_param != nullptr) {
+			LogMessage("progress bar", static_cast<const MessageText*>(p->prog_bar_param)->msg);
+			status = STATUS_RUNNING;
+		} else if (p->mode == MODE_SYSTEM_MESSAGE) {
+			LogMessage("system message, answered with OK", p->sys_msg_param);
+		}
 	}
 
-	g_status = STATUS_FINISHED;
+	g_status = status;
 
 	return OK;
 }
@@ -716,6 +797,7 @@ int KYTY_SYSV_ABI MsgDialogProgressBarSetMsg(int target, const char* msg) {
 	LOGF("\t target = %d\n"
 	     "\t msg    = 0x%016" PRIx64 "\n",
 	     target, reinterpret_cast<uint64_t>(msg));
+	LogMessage("progress bar", msg);
 
 	return OK;
 }
